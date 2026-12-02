@@ -57,7 +57,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     p.add_argument('--switch_at', type=int, default=0,
                    help='method B (arm mage): after this epoch, if every block\'s graph entropy > 0.99, replace the '
                         'graph experts by the slim mean term (keep all other weights) and continue')
-    p.add_argument('--identity', default='learned', choices=['learned', 'profile', 'none', 'pca', 'scpt', 'hraw', 'hrel', 'wpca', 'wpcarel'],
+    p.add_argument('--identity', default='learned', choices=['learned', 'profile', 'none', 'pca', 'scpt', 'hraw', 'hrel', 'wpca', 'wpcarel', 'whraw'],
                    help='step 8 only: sensor identity = learned embedding, computed profile, none, or the PCA / SCPT baselines (id_features.py)')
     p.add_argument('--profile_days', type=int, default=0,
                    help='computed profile from only the last N days of the training span (0 = whole span)')
@@ -66,6 +66,17 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     p.add_argument('--id_window', type=int, default=0,
                    help='identity hrel: 1 = resample each sensor\'s identity from a random 1-7 day window every batch (cold-start training)')
     p.add_argument('--id_os', type=int, default=0, help='identity hrel: 1 = add occupancy and speed (relative to the network mean)')
+    p.add_argument('--id_p0', type=float, default=0.0, help='window training: share of 0-day windows (identity = network-mean prior)')
+    p.add_argument('--id_shrink', type=int, default=0, help='window identities: 1 = shrink a k-day identity toward the prior, w = k / (k + tau)')
+    p.add_argument('--id_tau', type=float, default=0.0, help='shrinkage: fixed tau in days (0 = estimated from the known sensors)')
+    p.add_argument('--id_prior', default='net', choices=['net', 'known'],
+                   help='prior / shrinkage target: net = behaves like the network mean; known = average known sensor')
+    p.add_argument('--no_mean', type=int, default=0, help='ablation: switch off the network-mean term (c_b fixed at 0)')
+    p.add_argument('--id_kmax', type=int, default=7, help='window training: longest short window (days)')
+    p.add_argument('--id_pfull', type=float, default=0.3, help='window training: probability of the whole training span')
+    p.add_argument('--eval_finetune', type=int, default=0,
+                   help='--eval_ckpt with identity learned: fit only the unseen sensors\' embedding rows on their last k days '
+                        '(rest frozen) for this many steps; rows start from the known sensors\' mean embedding')
     p.add_argument('--holdout', type=float, default=0.0,
                    help='unseen-sensor test: fraction of sensors excluded from training (loss and network average)')
     p.add_argument('--log_graph', type=int, default=0, help='step 8 only: print graph entropy after every epoch')
@@ -111,22 +122,28 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
         prof = id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, dev=dev, seed=a.seed,
                                  unseen_days=a.unseen_days, scale=(mean, std))
     win = None
-    if (a.identity == 'hrel' and (a.id_window or a.id_os)) or a.identity in ('wpca', 'wpcarel'):   # 2026-11-18 cold start (wpca*: PCA, short-window aware)
+    if (a.identity == 'hrel' and (a.id_window or a.id_os)) or a.identity in ('wpca', 'wpcarel', 'whraw'):   # 2026-11-18 cold start (wpca*: PCA, short-window aware)
         import id_features
         win = id_features.WindowIdentity(f'{ROOT}/raw/ASTGNN/data/{a.dataset}/{a.dataset}.npz', z['data'], int(idx['train'][-1]) + 1,
                                          np.ones(N, bool) if hold is None else ~hold, use_os=bool(a.id_os), dev=dev, seed=a.seed,
-                                         kind={'wpca': 'pca', 'wpcarel': 'pcarel'}.get(a.identity, 'hrel'))
+                                         kind={'wpca': 'pca', 'wpcarel': 'pcarel', 'whraw': 'hraw'}.get(a.identity, 'hrel'),
+                                         p0=a.id_p0, shrink=bool(a.id_shrink), kmax=a.id_kmax, p_full=a.id_pfull,
+                                         tau=a.id_tau, prior=a.id_prior)
         eval_prof = win.eval_identity(a.unseen_days)
         prof = eval_prof.clone()
     if a.arm:
         model = streams.MAGEStream(margs, arm=a.arm, lam=a.lam, graph_fix=a.graph_fix, hier_rank=a.hier_rank, fixed_graph=G,
-                                   identity='profile' if a.identity in ('pca', 'scpt', 'hraw', 'hrel', 'wpca', 'wpcarel') else a.identity, profile=prof, node_num=N, input_dim=C, output_dim=1,
+                                   identity='profile' if a.identity in ('pca', 'scpt', 'hraw', 'hrel', 'wpca', 'wpcarel', 'whraw') else a.identity, profile=prof, node_num=N, input_dim=C, output_dim=1,
                                    seq_len=a.seq_len, horizon=a.horizon).to(dev)
         n_enc = model.encoder_params()
     else:
         model = models.MAGEX(margs, encoder=a.encoder, node_num=N, input_dim=C, output_dim=1,
                              seq_len=a.seq_len, horizon=a.horizon).to(dev)
         n_enc = models.n_params(model.encoder)
+    if a.no_mean:                              # 2026-12-01 ablation: no network-mean term in any block
+        with torch.no_grad():
+            model.c_logit.zero_()
+        model.c_logit.requires_grad_(False)
     train_cols = slice(None)
     if hold is not None:
         model.mean_mask = torch.from_numpy(~hold).to(dev)
@@ -162,27 +179,67 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
         def ident(k):                          # identity with unseen sensors from their last k days (0 = all days)
             if win is not None:
                 return win.eval_identity(k)
+            if a.identity in ('hraw', 'hrel') and k < 0:
+                return None
             if a.identity in ('hraw', 'hrel'):
                 return id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, ~hold, dev=dev, seed=a.seed,
                                          unseen_days=k, scale=(mean, std)).to(dev)
             return None if k else model.profile.clone()   # pca / scpt / profile: whole span only
-        out = {}
+        out, out_all = {}, {}                  # unseen MAE; unseen [MAE, RMSE, MAPE]
+        if a.identity == 'learned' and a.eval_finetune:   # baseline: fit the new sensors' embedding on their k days
+            emb = model.prompt.spatial_prompt
+            st0 = {k_: v.clone() for k_, v in model.state_dict().items()}
+            t_end = int(idx['train'][-1]) + 1
+            for d in a.eval_days.split(','):
+                model.load_state_dict(st0)
+                with torch.no_grad():
+                    emb[hc] = emb[kmask].mean(0)
+                if d != '0':
+                    lo = 0 if d == 'full' else t_end - int(d) * 288
+                    ixs = idx['train'][(idx['train'] - (a.seq_len - 1) >= lo) & (idx['train'] + a.horizon < t_end)]
+                    for p_ in model.parameters():
+                        p_.requires_grad_(False)
+                    emb.requires_grad_(True)
+                    o2 = torch.optim.Adam([emb], lr=1e-2)
+                    rowmask = torch.zeros_like(emb); rowmask[hc] = 1
+                    g2 = torch.Generator(device='cpu').manual_seed(a.seed)
+                    model.eval()
+                    for _ in range(a.eval_finetune):
+                        ix = ixs[torch.randint(0, len(ixs), (min(a.bs, len(ixs)),), generator=g2).to(dev)]
+                        x, y = batch(ix)
+                        o = model(x, bias=bias)
+                        o = o[0] if isinstance(o, tuple) else o
+                        l2 = masked_metrics((o[..., 0] * std + mean)[..., hc], y[..., hc])[0]
+                        o2.zero_grad(set_to_none=True); l2.backward(); emb.grad.mul_(rowmask); o2.step()
+                P, Y = predict('test')
+                mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]; out[d] = mm[0]; out_all[d] = mm
+                print(f'finetune days {d}: unseen MAE {out[d]:.3f}', flush=True)
+            json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, finetune_steps=a.eval_finetune,
+                           unseen_mae=out, unseen_all=out_all), open(a.out, 'w'))
+            return
         for d in a.eval_days.split(','):
             if a.identity in ('learned', 'none'):
                 if d != a.eval_days.split(',')[0]:
-                    out[d] = out[a.eval_days.split(',')[0]]; continue
+                    out[d] = out[a.eval_days.split(',')[0]]; out_all[d] = out_all[a.eval_days.split(',')[0]]; continue
+            elif d.startswith('nn'):           # baseline: copy the nearest known sensor's identity (window models)
+                if win is None:
+                    continue
+                E = win.nearest_known(int(d[2:]))
+                model.profile.copy_(E); eval_prof = E
             else:
                 E = ident(0 if d in ('0', 'full') else int(d))
                 if E is None:
                     continue
-                if d == '0':
+                if d == '0' and win is not None and (a.id_p0 or a.id_shrink):
+                    E = win.eval_identity(-1)  # trained with a network-mean prior: 0 days -> prior
+                elif d == '0':
                     E = E.clone(); E[hc] = E[kmask].mean(0)
                 model.profile.copy_(E)
                 eval_prof = E                  # predict() re-copies eval_prof for window models
             P, Y = predict('test')
-            out[d] = masked_metrics(P[..., hc], Y[..., hc])[0].item()
+            mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]; out[d] = mm[0]; out_all[d] = mm
             print(f'eval days {d}: unseen MAE {out[d]:.3f}', flush=True)
-        json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, unseen_mae=out), open(a.out, 'w'))
+        json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, unseen_mae=out, unseen_all=out_all), open(a.out, 'w'))
         return
     best, best_state, wait, ep_times, log = float('inf'), None, 0, [], []
     torch.cuda.reset_peak_memory_stats(dev)

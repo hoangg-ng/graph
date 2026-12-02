@@ -28,7 +28,99 @@ The forecast for sensor *i* at time *t* follows a factor model, *y*_it = *λ*_i 
 
 Dividing by the network mean cancels day effects such as weekends, holidays and weather, because the sensor and the mean see the same day. A 1-day relative profile identifies the right sensor among all sensors 66 % of the time on PEMS04, against 39 % for the raw profile (PEMS08: 54 % vs 34 %). Window training removes the gap between how identity is seen in training (exact, whole span) and at test time (noisy, a few days). Implemented in slim MAGE (`MAGE_MS/streams.py`, arm `lite`) with `--identity hrel --id_window 1`; `--id_os 1` adds occupancy and speed profiles.
 
-## 3. Results
+## 3. Main results (12 → 12 steps, seed 0)
+
+Full method: relative profile + window training + network-mean prior (10 % of training windows give a sensor 0 days of history, so its identity is "behaves like the network mean"; a k-day identity is shrunk toward that prior with weight k / (k + *τ*), *τ* estimated from the known sensors). Every method is scored the same way: its final 12-step forecast of each unseen sensor against the measured flow (masked MAE, lower is better). Columns give the new sensor 0, 1, 3 or 7 days or the full training span of its own data; every method also sees the sensor's last 12 readings as forecast input. Baselines are published methods built for sensors or locations without training data; all are run in our pipeline on the same split (code and deviations from each paper: `MAGE_MS/others/unseen/`). Bold = best in column; "…" = run not finished; "–" = not applicable.
+
+**PEMS04, unseen-sensor MAE**
+
+| Method | Venue | 0 d | 1 d | 3 d | 7 d | Full |
+|---|---|---|---|---|---|---|
+| IGNNK | AAAI 2021 | … | … | … | … | … |
+| INCREASE | WWW 2023 | – | – | – | – | – |
+| KITS | AAAI 2025 | … | … | … | … | … |
+| Frigate | KDD 2023 | … | … | … | … | … |
+| STSM | IJCAI 2024 | 27.10 | 27.10 | 27.10 | 27.10 | 27.10 |
+| ST-FiT | AAAI 2025 | 22.98 | 22.98 | 22.98 | 22.98 | 22.98 |
+| SC-SAMG | Sensors 2026 | … | … | … | … | … |
+| SCPT | DMKD 2024 | – | 29.28 | 27.53 | 25.10 | – |
+| PCA embedding | arXiv 2024 | 37.73 | 35.71 | 24.33 | 21.39 | 20.85 |
+| **Ours** | | **22.20** | **22.55** | **20.86** | **20.21** | **20.01** |
+
+**PEMS08, unseen-sensor MAE**
+
+| Method | Venue | 0 d | 1 d | 3 d | 7 d | Full |
+|---|---|---|---|---|---|---|
+| IGNNK | AAAI 2021 | 24.66 | 24.66 | 24.66 | 24.66 | 24.66 |
+| INCREASE | WWW 2023 | – | – | – | – | – |
+| KITS | AAAI 2025 | … | … | … | … | … |
+| Frigate | KDD 2023 | … | … | … | … | … |
+| STSM | IJCAI 2024 | 24.04 | 24.04 | 24.04 | 24.04 | 24.04 |
+| ST-FiT | AAAI 2025 | 19.97 | 19.97 | 19.97 | 19.97 | 19.97 |
+| SC-SAMG | Sensors 2026 | … | … | … | … | … |
+| SCPT | DMKD 2024 | – | 29.28 | 22.62 | 21.12 | – |
+| PCA embedding | arXiv 2024 | 22.26 | 22.22 | 17.29 | 16.91 | 16.91 |
+| **Ours** | | **17.20** | **16.66** | **15.79** | **15.71** | **15.71** |
+
+Notes:
+- IGNNK, STSM and ST-FiT never read the new sensor's own history, so their row is constant. SCPT is trained once per history length (1, 3, 7 days), so it has no 0-day or full column. SCPT and PCA run inside our backbone.
+- INCREASE is hidden: our port gives 83–106 MAE on the PEMS08 unseen sensors against 31 on known-sensor validation, which is a bug in the port, not a result.
+- KITS (self-loop variant), SC-SAMG (capped at 15 epochs, about 15 min per epoch), Frigate and IGNNK on PEMS04 were stopped before finishing and must be rerun. Frigate on PEMS04 diverged to NaN in the first epoch and needs a fix first.
+- SC-SAMG's own paper reports MAE 25.85 / 26.22 / 26.45 (PEMS04) and 21.32 / 21.35 / 21.12 (PEMS08) at 1 / 3 / 7 days, under its own protocol (30 % unseen, 10 random splits), so those numbers are not in the table.
+- RMSE and MAPE: `MAGE_MS/results/main12/paper_table.md`; LaTeX: `paper_table.tex`.
+
+So far ours is best in every column on both datasets. One seed; the remaining baselines are still to be filled in.
+
+## 4. Ablation (12 → 12 steps, seed 0)
+
+Each row changes one part of the full model. "Known" = MAE on the training sensors. Bold = best in column.
+
+**PEMS04**
+
+| Variant | 0 d | 1 d | 3 d | 7 d | Full | Known |
+|---|---|---|---|---|---|---|
+| Full model | 22.20 | 22.55 | **20.86** | 20.21 | 20.01 | **18.19** |
+| A. no prior | 26.16 | 22.56 | **20.85** | **20.16** | **20.00** | 18.23 |
+| A. 0-day windows only | 22.25 | 22.57 | 20.94 | 20.31 | 20.16 | 18.30 |
+| A. shrinkage only | 25.33 | 22.62 | 20.98 | 20.25 | 20.04 | 18.20 |
+| B. shrink toward known-sensor mean | 22.21 | 22.45 | 21.00 | 20.36 | 20.09 | 18.25 |
+| C. fixed *τ* = 0.5 day | 22.21 | 22.43 | 20.91 | 20.36 | 20.11 | 18.35 |
+| C. fixed *τ* = 2 days | 22.28 | 22.32 | 21.25 | 20.89 | 20.70 | 18.51 |
+| D. 0-day share 5 % | 22.57 | 22.79 | 21.06 | 20.37 | 20.14 | 18.38 |
+| D. 0-day share 20 % | **22.10** | 22.37 | **20.86** | 20.26 | 20.06 | 18.29 |
+| E. no network mean in backbone | 22.41 | 22.81 | 21.03 | 20.40 | 20.23 | 18.80 |
+| E. no identity | 22.29 | **22.29** | 22.29 | 22.29 | 22.29 | 20.40 |
+| E. no identity, no network mean | 22.12 | 22.12 | 22.12 | 22.12 | 22.12 | 20.90 |
+
+**PEMS08**
+
+| Variant | 0 d | 1 d | 3 d | 7 d | Full | Known |
+|---|---|---|---|---|---|---|
+| Full model | 17.20 | 16.66 | 15.79 | 15.71 | 15.71 | 13.41 |
+| A. no prior | 19.58 | 16.48 | **15.65** | **15.59** | **15.56** | **13.34** |
+| A. 0-day windows only | 17.20 | 16.63 | 15.80 | 15.77 | 15.75 | 13.41 |
+| A. shrinkage only | 19.45 | 16.65 | 15.75 | 15.65 | 15.62 | **13.34** |
+| B. shrink toward known-sensor mean | **17.09** | 16.61 | 15.68 | 15.63 | 15.63 | 13.37 |
+| C. fixed *τ* = 0.5 day | 17.19 | **16.60** | 15.81 | 15.80 | 15.79 | 13.41 |
+| C. fixed *τ* = 2 days | 17.13 | 16.71 | 15.95 | 15.94 | 16.05 | 13.51 |
+| D. 0-day share 5 % | 17.45 | 16.67 | 15.75 | 15.68 | 15.68 | 13.39 |
+| D. 0-day share 20 % | 17.16 | 16.72 | 15.90 | 15.84 | 15.83 | 13.47 |
+| E. no network mean in backbone | 17.42 | 16.87 | 16.09 | 15.98 | 16.00 | 13.59 |
+| E. no identity | 17.33 | 17.33 | 17.33 | 17.33 | 17.33 | 14.13 |
+| E. no identity, no network mean | 17.30 | 17.30 | 17.30 | 17.30 | 17.30 | 14.56 |
+
+Conclusions:
+1. **Identity is the main source of accuracy once a sensor has history.** Without it the model is flat at 22.29 / 17.33; with it, 3 days give 20.86 / 15.79 and the full span 20.01 / 15.71. Known-sensor MAE also drops from 20.40 to 18.19 (PEMS04) and from 14.13 to 13.41 (PEMS08).
+2. **The network-mean prior makes the 0-day case safe, and the 0-day training windows do almost all of the work.** 0-day MAE falls from 26.16 / 19.58 to 22.20 / 17.20, about the no-identity level. The 0-day windows alone reach 22.25 / 17.20; shrinkage alone only 25.33 / 19.45. The cost with longer history is at most 0.15.
+3. **The network mean helps together with identity.** Removing it from the full model raises every column by 0.2–0.6; without identity it makes almost no difference. This matches the factor model *λ*_i · *f*_t.
+4. **No tuning needed.** The shrink target barely matters, the estimated *τ* matches a fixed 0.5 day, and a 0-day share of 10–20 % works. Only *τ* = 2 days (over-shrinking) and a 5 % share are clearly worse.
+5. **Limit.** At 0–1 days on PEMS04 the model is not better than no identity (22.20–22.55 vs 22.12–22.29). The gain starts at about 3 days.
+
+Not in this ablation, from earlier runs with a different setup (section 5): window training (1-day PEMS04 26.65 → 22.52) and relative vs raw profile. Both should be added as rows here.
+
+Table: `MAGE_MS/results/ablation12/ablation_table.md`.
+
+## 5. Earlier results (identity study)
 
 Every saved checkpoint is re-tested on the same unseen sensors with 0 days (identity set to the mean identity of the known sensors), the last 1, 3 or 7 days, or the full training span (`MAGE_MS/eval_history.py`). Values are means over 3–4 identically trained checkpoints; their spread is at most 0.15 for window-trained models.
 
@@ -77,7 +169,7 @@ Same idea in a second backbone (U-Trans-style STAEformer with the network mean, 
 
 In this backbone computed identity also memorises the training sensors: plain PCA is worse than no identity on PEMS08 (17.87 vs 16.91). Gaussian noise on the identity during training fixes it (16.40), while smaller identity capacity does not.
 
-## 4. Related work
+## 6. Related work
 
 | Work | What it does | Relation to ours |
 |---|---|---|
@@ -85,7 +177,7 @@ In this backbone computed identity also memorises the training sensors: plain PC
 | PCA embedding, Wang et al., arXiv 2411.11448 (2024) | node embedding = PCA of each sensor's daily curves; zero-shot across cities | our main computed-identity baseline; collapses with 1–3 days unless trained with windows |
 | SCPT, Prabowo et al., arXiv 2305.05237 | contrastive pre-trained encoder gives embeddings for new roads from 2 days of data | baseline; needs pre-training; below no identity on PEMS08 in our runs |
 | VaryST, arXiv 2610.19813 (2026) | node representation from about 7 days of observations, no node ID, global mean token, masks the patches the model relies on most | closest in spirit (observation-based identity plus global mean); does not test 1–3 days or compare with PCA, SCPT or no identity |
-| SC-SAMG, Sensors 26(15):4995 (2026) | cold-start forecasting at unseen sensors from a short support set via meta-graph learning | closest problem setting; full text not yet read, may overlap with window training |
+| SC-SAMG, Sensors 26(15):4995 (2026) | cold-start forecasting at unseen sensors from a short support set via meta-graph learning | closest problem setting (1 / 3 / 7 days of the new sensor, PEMS04/08); no 0-day case, no released code; baseline in section 3 |
 | EvoXXLTraffic, arXiv 2605.29768 (2026) | benchmark with growing sensor networks | reports that node-indexed embeddings collapse on new sensors, as in our learned-embedding row |
 | A2TTA, arXiv 2607.25875 (2026) | test-time adaptation with new embedding rows for new sensors | needs adaptation at test time; we use none |
 | ST-FiT (AAAI 2025), MoGERNN (2025) | inductive forecasting with limited data; MoGERNN uses 2 days on new roads | related settings, neighbour-based |
@@ -104,11 +196,11 @@ In this backbone computed identity also memorises the training sensors: plain PC
   - identity defined relative to the network mean;
   - the memorisation diagnosis for computed identity in an attention backbone;
   - the finding that learned graphs stand in for missing sensor identity.
-- Open weakness: PCA with window training ties our relative profile. The method contribution is mostly the training procedure. Making the network mean also act as the prior for a new sensor (shrink a k-day identity toward "behaves like the network mean", with weight k / (k + *τ*)) would give the relative profile a role PCA cannot play and should fix the 0- and 1-day columns. Not yet run.
+- Open weakness: PCA with window training ties our relative profile. The method contribution is mostly the training procedure. Making the network mean also act as the prior for a new sensor (shrink a k-day identity toward "behaves like the network mean", with weight k / (k + *τ*)) was run (sections 3–4): it fixes the 0-day column, but the gain comes from the 0-day training windows, not from the shrinkage.
 
-## 5. Limitations and next steps
+## 7. Limitations and next steps
 
-One seed for the slim-MAGE comparison (spread over identically trained checkpoints ≤ 0.15; across seeds, no identity varied by 0.06). Two datasets for the unseen-sensor study; PEMS03 and PEMS07 exist only for the full-history profile. The unseen sensors' last days are weekend-heavy (PEMS04 1 day = Sunday). Next: shrinkage toward the network mean with 0-day windows, 3 seeds, PEMS03/07, window training in the U-Trans-style backbone, VaryST and SC-SAMG as baselines.
+One seed for the slim-MAGE comparison (spread over identically trained checkpoints ≤ 0.15; across seeds, no identity varied by 0.06). Two datasets for the unseen-sensor study; PEMS03 and PEMS07 exist only for the full-history profile. The unseen sensors' last days are weekend-heavy (PEMS04 1 day = Sunday). Next: finish the stopped baselines (KITS, SC-SAMG, Frigate, IGNNK PEMS04) and fix the INCREASE and Frigate-PEMS04 ports; 3 seeds for ours and the strongest baselines; ablation rows for window training and raw vs relative profile; unseen ratio 10 / 30 / 50 %; PEMS03/07.
 
 ## Code
 
@@ -119,3 +211,30 @@ One seed for the slim-MAGE comparison (spread over identically trained checkpoin
 | Fair evaluation by history length | `MAGE_MS/eval_history.py` → `MAGE_MS/results/history/` |
 | Launchers | `MAGE_MS/run_relative.py`, `run_coldstart.py`, `run_pca_coldstart.py`, `run_inductive.py`; several jobs per process: `batch_run.py` |
 | U-Trans-style backbone, identity transfer, history encoder | `MAGE_MS/others/reimpl2.py`, `train_other2.py`, `run_idtransfer.py`, `run_newsensor.py`, `newsensor_eval.py` |
+| Main table and ablation launchers (12 → 12) | `MAGE_MS/run_main_table.py`, `MAGE_MS/run_ablation12.py`; tables: `make_paper_table.py`, `make_ablation_table.py` |
+| Published unseen-sensor baselines | `MAGE_MS/others/bench_unseen.py` (shared data, split, training loop and metrics) + one plug-in per method in `MAGE_MS/others/unseen/` (interface: `others/unseen/README.md`; each file's docstring lists its deviations from the paper) |
+
+## Reproducing sections 3–4
+
+Data: `data_w288/` (built by `prep.py`) and the road graphs in `raw/ASTGNN/data/{PEMS04,PEMS08}/`. Environment: `setup_env.sh` (creates `MAGE_MS/.venv`). All commands from `MAGE_MS/`, seed 0, 20 % unseen sensors (rng 123).
+
+Ours (full model) for one dataset, train and then evaluate at 0 / 1 / 3 / 7 / full:
+
+```bash
+B="--dataset PEMS04 --seq_len 12 --arm lite --seed 0 --tf32 1 --data_dir data_w288 --holdout 0.2 \
+   --identity hrel --id_window 1 --id_p0 0.1 --id_shrink 1"
+.venv/bin/python train.py $B --out results/main12/PEMS04_ours_prior.json
+.venv/bin/python train.py $B --eval_ckpt results/main12/ckpt/PEMS04_ours_prior.pt --out results/main12/PEMS04_ours_prior_eval.json
+```
+
+`run_main_table.py` runs all slim-MAGE rows (no identity, learned, PCA, SCPT k = 1/3/7, ours, ours + prior) on both datasets; `run_ablation12.py` runs the ablation rows. They use GPUs 1 and 6; change `(1, 6)` in the scripts for other GPUs.
+
+A published baseline (`<name>` = `ignnk`, `increase`, `kits`, `frigate`, `stsm`, `stfit`, `scsamg`):
+
+```bash
+cd others
+CUDA_VISIBLE_DEVICES=0 ../.venv/bin/python bench_unseen.py --model ext:<name> --dataset PEMS04
+# -> others/results/bench/<name>_PEMS04.json (unseen MAE/RMSE/MAPE per history length, plus 'krig' = unseen inputs also missing)
+```
+
+SC-SAMG was run with `--epochs 15`. Then `.venv/bin/python make_paper_table.py` and `.venv/bin/python make_ablation_table.py` rebuild the tables in `results/main12/` and `results/ablation12/`. Files in `others/results/bench/stale/` are earlier or broken runs and are not used.

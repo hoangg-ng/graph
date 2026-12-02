@@ -1,0 +1,23 @@
+\begin{table*}[t]\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llcccccccccc}
+\toprule
+\multirow{2}{*}{Method} & \multirow{2}{*}{Venue} & \multicolumn{5}{c}{PEMS04} & \multicolumn{5}{c}{PEMS08} \\
+\cmidrule(lr){3-7}\cmidrule(lr){8-12}
+ & & 0 d & 1 d & 3 d & 7 d & Full & 0 d & 1 d & 3 d & 7 d & Full \\
+\midrule
+IGNNK & AAAI 2021 & \dots & \dots & \dots & \dots & \dots & 24.66 & 24.66 & 24.66 & 24.66 & 24.66 \\
+INCREASE & WWW 2023 & -- & -- & -- & -- & -- & -- & -- & -- & -- & -- \\
+KITS & AAAI 2025 & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots \\
+Frigate & KDD 2023 & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots \\
+STSM & IJCAI 2024 & 27.10 & 27.10 & 27.10 & 27.10 & 27.10 & 24.04 & 24.04 & 24.04 & 24.04 & 24.04 \\
+ST-FiT & AAAI 2025 & 22.98 & 22.98 & 22.98 & 22.98 & 22.98 & 19.97 & 19.97 & 19.97 & 19.97 & 19.97 \\
+SC-SAMG & Sensors 2026 & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots & \dots \\
+SCPT & DMKD 2024 & -- & 29.28 & 27.53 & 25.10 & -- & -- & 29.28 & 22.62 & 21.12 & -- \\
+PCA embedding & arXiv 2024 & 37.73 & 35.71 & 24.33 & 21.39 & 20.85 & 22.26 & 22.22 & 17.29 & 16.91 & 16.91 \\
+\midrule
+Ours &  & \textbf{22.20} & \textbf{22.55} & \textbf{20.86} & \textbf{20.21} & \textbf{20.01} & \textbf{17.20} & \textbf{16.66} & \textbf{15.79} & \textbf{15.71} & \textbf{15.71} \\
+\bottomrule
+\end{tabular}
+\caption{Unseen-sensor MAE, 12$\to$12 steps. Columns: days of the new sensor's own data available.}
+\end{table*}

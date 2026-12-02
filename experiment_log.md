@@ -834,3 +834,84 @@ official reproduction) moved to `MAGE_MS/archive/` (see `MAGE_MS/archive/README.
 original paths. `others/results/staeformer_<ds>_s0_mean.json` had been overwritten by the 2026-11-09 U-Trans-style rerun
 (learned identity, 18.299 / 13.437); the cross-model-check values (18.350 / 13.407) are restored there and the rerun is
 saved as `staeformer_<ds>_s0_mean_idlearned.json`.
+
+## 2026-12-01 · 96-step baselines: test-time fine-tuning, SCPT with k days, network-mean prior
+Slim MAGE lite, T = 96 → 12, seed 0, 20 % unseen sensors (rng 123), `MAGE_MS/run_baselines.py` → `MAGE_MS/results/baselines/`.
+Unseen-sensor MAE at 0 / 1 / 3 / 7 days / full span.
+
+| Method | PEMS04 | PEMS08 |
+|---|---|---|
+| learned embedding, no adaptation | 31.8 at every k | 22.4 at every k |
+| learned + fine-tune unseen rows on own k days (300 steps, model frozen) | 31.80 / 22.77 / 21.04 / 19.45 / 19.20 | 22.41 / 19.42 / 16.07 / 15.51 / 15.30 |
+| SCPT encoder trained / applied on k = 1 / 3 / 7 days | – / 25.91 / 26.23 / 23.25 / – | – / 21.97 / 18.48 / 19.22 / – |
+| ours (relative + window), from history table | 24.61 / 22.52 / 20.82 / 20.26 / 20.05 | 18.59 / 16.70 / 16.03 / 15.98 / 15.99 |
+| ours + 0-day windows (p0 0.1) | 21.77 / 22.33 / 20.81 / 20.30 / 20.15 | 17.05 / 16.68 / 16.11 / 16.09 / 16.13 |
+| ours + shrinkage toward network-mean prior | 21.76 / 22.12 / 20.95 / 20.50 / 20.26 | 17.00 / 16.64 / 16.11 / 16.07 / 16.10 |
+| PCA + window + shrinkage | 21.61 / 21.70 / 20.75 / 20.27 / 20.18 | 17.05 / 16.71 / 16.17 / 16.11 / 16.14 |
+| no identity (history table) | 21.81 | 16.95 |
+
+Nearest known sensor (copy the full-span identity of the known sensor closest in the last 1 / 3 / 7 days) is worse than
+using the k-day identity directly (PEMS04 22.5 / 22.0 / 21.4, PEMS08 16.8 / 16.7 / 16.7).
+
+Findings: (1) the 0-day prior closes the 0-day gap to no identity (21.77 vs 21.81; 17.05 vs 16.95). (2) At 1 day on
+PEMS04 identity models still trail no identity (22.1–22.3 vs 21.81). (3) Fitting the learned embedding row on the new
+sensor's own data is the strongest baseline from 7 days on (19.45 vs 20.26 on PEMS04, 15.51 vs 15.98 on PEMS08); ours
+wins at 1 day on PEMS08 (16.70 vs 19.42) and ties at 3 days, and needs no gradient steps at test time. (4) SCPT with
+short histories is far behind.
+
+## 2026-12-01 · Main comparison table, 12 → 12 steps
+`MAGE_MS/run_main_table.py` (slim MAGE variants, `results/main12/`) and `MAGE_MS/others/bench_unseen.py` (STID, Graph WaveNet, AGCRN, road-graph GWNet, IGNNK-style; `others/results/bench/`), seed 0. Built by `MAGE_MS/make_main_table.py`; full MAE / RMSE / MAPE in `MAGE_MS/results/main12/main_table.md`.
+
+| Method | Test-time fit | PEMS04 0 d | PEMS04 1 d | PEMS04 3 d | PEMS04 7 d | PEMS04 full | PEMS08 0 d | PEMS08 1 d | PEMS08 3 d | PEMS08 7 d | PEMS08 full | PEMS04 known | PEMS08 known |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| *Persistence (last value)* | none | 31.34 | 31.34 | 31.34 | 31.34 | 31.34 | 27.35 | 27.35 | 27.35 | 27.35 | 27.35 | – | – |
+| *Historical average of own k days* | none | – | 77.26 | 47.22 | 39.90 | 39.45 | – | 48.20 | 38.12 | 36.60 | 36.06 | – | – |
+| **No identity** | | | | | | | | | | | | | |
+| Slim MAGE, no identity | none | 22.29 | **22.29** | 22.29 | 22.29 | 22.29 | 17.33 | 17.33 | 17.33 | 17.33 | 17.33 | 20.40 | 14.13 |
+| Graph WaveNet, road graph only | none | 28.65 | 28.65 | 28.65 | 28.65 | 28.65 | 23.06 | 23.06 | 23.06 | 23.06 | 23.06 | 23.40 | 18.96 |
+| IGNNK-style kriging (road graph) | none | 32.24 | 32.24 | 32.24 | 32.24 | 32.24 | 33.06 | 33.06 | 33.06 | 33.06 | 33.06 | 20.11 | 15.50 |
+| **Learned identity, fitted on own k days** | | | | | | | | | | | | | |
+| STID | gradient | 35.99 | 23.37 | 23.39 | 20.16 | 20.03 | 29.33 | 18.41 | 16.11 | 15.77 | 15.55 | 18.31 | 13.80 |
+| Graph WaveNet (adaptive graph) | gradient | 32.45 | 25.91 | 24.76 | 22.98 | 23.20 | 22.70 | 22.70 | 21.58 | 21.32 | 21.00 | 27.20 | 20.81 |
+| AGCRN | gradient | 100.06 | 29.70 | 28.27 | 24.03 | 24.24 | 57.91 | 26.74 | 27.25 | 26.60 | 26.45 | 23.25 | 22.91 |
+| Slim MAGE, learned | gradient | 43.04 | 25.00 | 22.09 | **20.13** | **19.76** | 26.80 | 22.17 | 16.42 | **15.49** | **15.19** | 18.19 | 13.72 |
+| **Computed identity** | | | | | | | | | | | | | |
+| SCPT encoder (trained per k) | none | – | 29.28 | 27.53 | 25.10 | – | – | 29.28 | 22.62 | 21.12 | – | 18.40 | 13.81 |
+| PCA embedding (as published) | none | 37.73 | 35.71 | 24.33 | 21.39 | 20.85 | 22.26 | 22.22 | 17.29 | 16.91 | 16.91 | 18.07 | 13.48 |
+| **Ours** | | | | | | | | | | | | | |
+| Relative profile + window training | none | 26.16 | 22.56 | **20.85** | 20.16 | 20.00 | 19.58 | **16.48** | **15.65** | 15.59 | 15.56 | 18.23 | 13.34 |
+| + network-mean prior (0-day windows, shrinkage) | none | **22.20** | 22.55 | 20.86 | 20.21 | 20.01 | **17.20** | 16.66 | 15.79 | 15.71 | 15.71 | 18.19 | 13.41 |
+
+Findings: ours is best of all methods at 1 and 3 days on PEMS08 (16.48 / 15.65, against 18.41 / 16.11 for STID fitted
+on the same days) and at 3 days on PEMS04 (20.85); the prior variant is best at 0 days (22.20 / 17.20, level with no
+identity 22.29 / 17.33). PEMS04 1 day: no identity 22.29 vs ours 22.55 (best adaptive model STID 23.37). From 7 days on,
+slim MAGE with a learned embedding fitted by gradient on the new sensor's data wins (20.13 / 15.49 vs ours 20.16 / 15.59;
+full 19.76 / 15.19 vs 20.00 / 15.56). SCPT k1 gives 29.281 on both datasets by coincidence (each matches its own overall
+test MAE).
+
+## 2026-12-01 · Ablations of the network-mean prior, 12 → 12 steps
+`MAGE_MS/run_ablation12.py` → `MAGE_MS/results/ablation12/`, table by `MAGE_MS/make_ablation_table.py`. Seed 0.
+
+| Variant | PEMS04 0 | PEMS04 1 | PEMS04 3 | PEMS04 7 | PEMS04 full | PEMS04 known | PEMS08 0 | PEMS08 1 | PEMS08 3 | PEMS08 7 | PEMS08 full | PEMS08 known |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Full model: ours + network-mean prior | 22.20 | 22.55 | 20.86 | 20.21 | 20.01 | 18.19 | 17.20 | 16.66 | 15.79 | 15.71 | 15.71 | 13.41 |
+| A. no prior (ours) | 26.16 | 22.56 | 20.85 | 20.16 | 20.00 | 18.23 | 19.58 | 16.48 | 15.65 | 15.59 | 15.56 | 13.34 |
+| A. 0-day windows only | 22.25 | 22.57 | 20.94 | 20.31 | 20.16 | 18.30 | 17.20 | 16.63 | 15.80 | 15.77 | 15.75 | 13.41 |
+| A. shrinkage only | 25.33 | 22.62 | 20.98 | 20.25 | 20.04 | 18.20 | 19.45 | 16.65 | 15.75 | 15.65 | 15.62 | 13.34 |
+| B. shrink toward known-sensor mean | 22.21 | 22.45 | 21.00 | 20.36 | 20.09 | 18.25 | 17.09 | 16.61 | 15.68 | 15.63 | 15.63 | 13.37 |
+| C. fixed τ = 0.5 day | 22.21 | 22.43 | 20.91 | 20.36 | 20.11 | 18.35 | 17.19 | 16.60 | 15.81 | 15.80 | 15.79 | 13.41 |
+| C. fixed τ = 2 days | 22.28 | 22.32 | 21.25 | 20.89 | 20.70 | 18.51 | 17.13 | 16.71 | 15.95 | 15.94 | 16.05 | 13.51 |
+| D. 0-day share 5 % | 22.57 | 22.79 | 21.06 | 20.37 | 20.14 | 18.38 | 17.45 | 16.67 | 15.75 | 15.68 | 15.68 | 13.39 |
+| D. 0-day share 20 % | 22.10 | 22.37 | 20.86 | 20.26 | 20.06 | 18.29 | 17.16 | 16.72 | 15.90 | 15.84 | 15.83 | 13.47 |
+| E. no network mean in backbone | 22.41 | 22.81 | 21.03 | 20.40 | 20.23 | 18.80 | 17.42 | 16.87 | 16.09 | 15.98 | 16.00 | 13.59 |
+| E. no identity | 22.29 | 22.29 | 22.29 | 22.29 | 22.29 | 20.40 | 17.33 | 17.33 | 17.33 | 17.33 | 17.33 | 14.13 |
+| E. no identity, no network mean | 22.12 | 22.12 | 22.12 | 22.12 | 22.12 | 20.90 | 17.30 | 17.30 | 17.30 | 17.30 | 17.30 | 14.56 |
+
+Findings: (A) the 0-day gain comes from 0-day windows (PEMS04 0 d 26.16 → 22.25); shrinkage alone barely helps
+(25.33) but on top of 0-day windows recovers the long-history loss on PEMS04 (full 20.16 → 20.01). (B) Shrinking toward
+the known-sensor mean works as well as the network-mean prior (PEMS08 slightly better), so the prior's target is not
+what matters. (C) Estimated τ is as good as τ = 0.5; τ = 2 over-shrinks (PEMS04 full 20.70). (D) 10 % 0-day windows is
+a fair middle; 5 % leaves 0 d worse, 20 % costs a little at long histories on PEMS08. (E) Removing the network mean
+costs 0.2–0.3 at every history length and 0.6 / 0.2 on known sensors; without identity the network mean does not help
+unseen sensors (22.29 vs 22.12, 17.33 vs 17.30) but does help known ones (20.40 vs 20.90). The network mean pays off
+only together with an identity.

@@ -53,7 +53,7 @@ class SCPTEncoder(nn.Module):
         return self.fc(torch.cat([h.mean(-1), h.std(-1), h.amax(-1)], -1))
 
 
-def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0):
+def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0, unseen_days=0):
     g = torch.Generator(device='cpu').manual_seed(seed)
     x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)   # (N, T)
     N, T = x.shape
@@ -80,7 +80,16 @@ def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, ta
     enc.eval()
     with torch.no_grad():
         W = x[:, :(T // L) * L].reshape(N, T // L, L)            # all non-overlapping 2-day windows
-        E = torch.stack([enc(W[:, j]) for j in range(W.shape[1])]).mean(0).cpu().numpy()
+        E = torch.stack([enc(W[:, j]) for j in range(W.shape[1])]).mean(0)
+        if unseen_days and mask is not None:   # 2026-12-01: unseen sensors embedded from their last k days only
+            un = torch.from_numpy(np.where(~mask)[0]).to(dev)
+            last = x[un, T - unseen_days * 288:]                 # (n, k * 288)
+            if unseen_days == 1:
+                crops = [last.repeat(1, 2)]                      # one day, repeated to the 2-day input length
+            else:
+                crops = [last[:, j * 288:j * 288 + L] for j in range(unseen_days - 1)]   # 2-day crops, 1-day stride
+            E[un] = torch.stack([enc(c) for c in crops]).mean(0)
+        E = E.cpu().numpy()
     return _standardise(E)
 
 
@@ -111,7 +120,7 @@ def build(kind, data, train_end, mask=None, dev='cuda', seed=0, k=8, unseen_days
     if kind == 'pca':
         return pca_embedding(data, train_end, mask, k=k)
     if kind == 'scpt':
-        return scpt_embedding(data, train_end, mask, dev=dev, seed=seed)
+        return scpt_embedding(data, train_end, mask, dev=dev, seed=seed, unseen_days=unseen_days)
     raise ValueError(kind)
 
 
@@ -161,7 +170,8 @@ class WindowIdentity:
       eval_identity(k)  : known sensors whole span; unseen sensors only their last k days (0 = whole span)
     Columns standardised with the known sensors' whole-span statistics."""
 
-    def __init__(self, raw_path, data, train_end, mask, use_os=False, dev='cuda', p_full=0.3, kmax=7, seed=0, kind='hrel', k=8):
+    def __init__(self, raw_path, data, train_end, mask, use_os=False, dev='cuda', p_full=0.3, kmax=7, seed=0, kind='hrel', k=8,
+                 p0=0.0, shrink=False, tau=0.0, prior='net'):
         r = np.load(raw_path)['data'][:train_end].astype(np.float64)        # (T, N, 3): flow, occupancy, speed
         slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
         s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // 288; N = r.shape[1]
@@ -170,6 +180,9 @@ class WindowIdentity:
         if kind == 'hrel':
             parts = [rel(H(0), 1.0)] + ([rel(H(1), 1e-3), rel(H(2), 1.0)] if use_os else [])
             P = np.concatenate(parts, 1).transpose(0, 2, 1)                  # (D, N, F)
+        elif kind == 'hraw':   # 2026-12-01 ablation: same windows, log hourly values without dividing by the network mean
+            parts = [np.log(H(0) + 1.0)] + ([np.log(H(1) + 1e-3), np.log(H(2) + 1.0)] if use_os else [])
+            P = np.concatenate(parts, 1).transpose(0, 2, 1)
         else:   # 2026-11-18 PCA embedding (arXiv 2411.11448) per day; kind 'pcarel' = PCA of network-relative day curves
             if kind == 'pca':
                 Z = data[s0:s0 + D * 288, :, 0].astype(np.float64).reshape(D, 288, N)            # normalised flow, as the paper
@@ -182,24 +195,53 @@ class WindowIdentity:
             P = (Z - mu5) @ Vt[:k].T                                         # (D, N, k); window mean = projected mean curve
         full = P.mean(0)
         self.mu, self.sd = full[mask].mean(0), full[mask].std(0) + 1e-6
+        # 2026-12-01 network-mean prior. prior = identity of a sensor that behaves exactly like the network mean
+        # (log ratio 0) for hrel; the known sensors' mean for the other kinds. shrink: a k-day identity is pulled toward
+        # the prior with weight w = k / (k + tau) per feature, tau = within-sensor day-to-day variance / between-sensor
+        # variance of whole-span identities (known sensors; empirical Bayes). p0: share of 0-day windows in training.
+        prior = np.zeros(P.shape[2]) if (kind == 'hrel' and prior == 'net') else self.mu     # prior 'known': average known sensor
+        self.prior = torch.tensor((prior - self.mu) / self.sd, dtype=torch.float32, device=dev)
+        within = P[:, mask].var(0).mean(0); between = full[mask].var(0) + 1e-9
+        self.tau = torch.tensor(within / between if not tau else np.full(P.shape[2], tau), dtype=torch.float32, device=dev)
+        self.p0, self.shrink = p0, shrink
         self.C = torch.tensor(np.concatenate([np.zeros((1,) + P.shape[1:]), np.cumsum(P, 0)]), dtype=torch.float32, device=dev)
         self.mu_t = torch.tensor(self.mu, dtype=torch.float32, device=dev); self.sd_t = torch.tensor(self.sd, dtype=torch.float32, device=dev)
         self.D, self.N, self.mask, self.p_full, self.kmax, self.dev = D, N, mask, p_full, kmax, dev
         self.g = torch.Generator(device='cpu').manual_seed(seed)
 
-    def _window(self, s, k):                                                # s, k: (N,) long on dev
+    def _window(self, s, k):                                                # s, k: (N,) long on dev; k = 0 -> prior
         n = torch.arange(self.N, device=self.dev)
-        return ((self.C[s + k, n] - self.C[s, n]) / k[:, None].float() - self.mu_t) / self.sd_t
+        kc = k.clamp_min(1)
+        s = torch.minimum(s, self.D - kc)                                  # k = 0 rows: any valid window (replaced)
+        E = ((self.C[s + kc, n] - self.C[s, n]) / kc[:, None].float() - self.mu_t) / self.sd_t
+        kf = k[:, None].float()
+        if self.shrink:
+            w = kf / (kf + self.tau)                                       # (N, F); k = 0 -> w = 0
+            E = w * E + (1 - w) * self.prior
+        return torch.where(kf > 0, E, self.prior.expand_as(E))
 
     def sample(self):
         k = torch.randint(1, self.kmax + 1, (self.N,), generator=self.g)
         full = torch.rand(self.N, generator=self.g) < self.p_full
         k = torch.where(full, torch.full_like(k, self.D), k)
-        s = (torch.rand(self.N, generator=self.g) * (self.D - k + 1).float()).long()
+        if self.p0:
+            k = torch.where(torch.rand(self.N, generator=self.g) < self.p0, torch.zeros_like(k), k)
+        s = (torch.rand(self.N, generator=self.g) * (self.D - k.clamp_min(1) + 1).float()).long()
         return self._window(s.to(self.dev), k.to(self.dev))
 
-    def eval_identity(self, unseen_days=0):
+    def nearest_known(self, unseen_days):
+        """Baseline: each unseen sensor takes the whole-span identity of the known sensor whose identity over the same
+        last k days is closest (no shrinkage)."""
+        D, n = self.D, torch.arange(self.N, device=self.dev)
+        short = ((self.C[D, n] - self.C[D - unseen_days, n]) / unseen_days - self.mu_t) / self.sd_t
+        full = ((self.C[D, n] - self.C[0, n]) / D - self.mu_t) / self.sd_t
+        km = torch.from_numpy(self.mask).to(self.dev); kn = torch.where(km)[0]; un = torch.where(~km)[0]
+        j = torch.cdist(short[un], short[kn]).argmin(1)
+        out = full.clone(); out[un] = full[kn[j]]
+        return out
+
+    def eval_identity(self, unseen_days=0):                                # -1 = no days (prior)
         k = torch.full((self.N,), self.D, dtype=torch.long)
         if unseen_days:
-            k[torch.from_numpy(~self.mask)] = unseen_days
+            k[torch.from_numpy(~self.mask)] = max(unseen_days, 0)
         return self._window((self.D - k).to(self.dev), k.to(self.dev))
