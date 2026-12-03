@@ -7,7 +7,8 @@ results/robust/jobs.json and claim each with an exclusive file in logs/robust/cl
 and chains appended later (Cini et al., SC-SAMG) are picked up. A step whose output JSON exists is skipped. A worker
 exits when nothing is left to claim and jobs.json has "final": true.
 Usage: python run_robust.py make            (write jobs.json: methods ready now)
-       python run_robust.py run GPU WORKERS (one per GPU)"""
+       python run_robust.py run GPU WORKERS (one per GPU; jobs as threads)
+       python run_robust.py runp GPU WORKERS (jobs as separate processes, one CPU core each)"""
 import json, os, sys, threading, time, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__)); os.chdir(HERE)
@@ -54,9 +55,13 @@ if sys.argv[1] == 'make':
     sys.exit()
 
 G, W = sys.argv[2], int(sys.argv[3])
+PROC = sys.argv[1] == 'runp'   # 2026-12-02: each job in its own process (own CPU core); 'run' = threads in one process
 os.environ.update(CUDA_DEVICE_ORDER='PCI_BUS_ID', CUDA_VISIBLE_DEVICES=G)
 os.makedirs(CLAIM, exist_ok=True)
-import train  # noqa: E402  (after CUDA_VISIBLE_DEVICES)
+if PROC:
+    import subprocess
+else:
+    import train  # noqa: E402  (after CUDA_VISIBLE_DEVICES)
 
 
 class ThreadStdout:
@@ -105,12 +110,15 @@ def worker(i):
             kind = 'eval' if '--eval_ckpt' in s['argv'] else 'train'
             say('start', c['name'], kind)
             with open(f"logs/robust/{c['name']}_{kind}.log", 'w') as f:
-                out.local.f = f
-                try:
-                    train.main(s['argv'])
-                except Exception:
-                    traceback.print_exc(file=f)
-                f.flush()
+                if PROC:
+                    subprocess.run([sys.executable, 'train.py'] + s['argv'], stdout=f, stderr=subprocess.STDOUT)
+                else:
+                    out.local.f = f
+                    try:
+                        train.main(s['argv'])
+                    except Exception:
+                        traceback.print_exc(file=f)
+                    f.flush()
             out.local.f = out.default
             ok = os.path.exists(s['out'])
             say('done' if ok else 'FAILED', c['name'], kind)

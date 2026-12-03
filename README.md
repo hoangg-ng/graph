@@ -64,29 +64,29 @@ Deviations from the papers are listed in the code (`MAGE_MS/train.py`, `MAGE_MS/
 
 ### 3.3 Results
 
-Unseen-sensor MAE, lower is better; bold = best in column; "–" = not defined for the method. Interim: unseen-sensor draw 1 of 3; the final table is mean ± std over the 3 draws.
+Unseen-sensor MAE, lower is better. Each cell: mean ± std over the 3 draws of unseen sensors; each k-day result is first averaged over the 7 history end days. Bold = best mean; "–" = not defined for the method. RMSE and MAPE: `MAGE_MS/results/samebb/samebb_table.md`.
 
 **PEMS04**
 
 | Method | Venue | 0 d | 1 d | 3 d | 7 d | Full |
 |---|---|---|---|---|---|---|
-| PCA embedding | arXiv 2024 | 37.73 | 26.51 | 23.24 | 21.41 | 20.85 |
-| SCPT | DMKD 2024 | 40.15 | 29.68 | 27.54 | 26.72 | 21.90 |
-| Cini et al. | NeurIPS 2023 | 39.50 | 24.03 | 21.70 | 20.52 | 20.66 |
-| EAC | ICLR 2025 | 36.67 | 22.96 | 21.32 | 20.82 | 20.88 |
-| SC-SAMG | Sensors 2026 | – | 22.19 | 21.86 | 21.71 | 21.72 |
-| **Ours** | | **22.20** | **21.06** | **20.46** | **20.08** | **20.01** |
+| PCA embedding | arXiv 2024 | 34.38 ± 3.34 | 24.42 ± 1.85 | 21.72 ± 1.41 | 19.77 ± 1.36 | 19.27 ± 1.34 |
+| SCPT | DMKD 2024 | 36.21 ± 3.40 | 28.65 ± 0.83 | 27.04 ± 0.63 | 26.40 ± 0.63 | 20.36 ± 1.44 |
+| Cini et al. | NeurIPS 2023 | 37.17 ± 2.60 | 22.18 ± 1.67 | 19.63 ± 1.68 | **18.57** ± 1.54 | **18.62** ± 1.60 |
+| EAC | ICLR 2025 | 34.85 ± 3.90 | 21.24 ± 1.65 | 19.63 ± 1.43 | 19.14 ± 1.39 | 19.11 ± 1.46 |
+| SC-SAMG | Sensors 2026 | – | 21.08 ± 1.13 | 20.80 ± 1.08 | 20.68 ± 1.04 | 20.70 ± 1.06 |
+| **Ours** | | **21.29** ± 1.18 | **19.84** ± 1.24 | **19.25** ± 1.19 | 18.95 ± 1.16 | 18.90 ± 1.14 |
 
 **PEMS08**
 
 | Method | Venue | 0 d | 1 d | 3 d | 7 d | Full |
 |---|---|---|---|---|---|---|
-| PCA embedding | arXiv 2024 | 22.26 | 20.94 | 19.10 | 17.13 | 16.91 |
-| SCPT | DMKD 2024 | 23.35 | 24.86 | 23.56 | 21.96 | 17.58 |
-| Cini et al. | NeurIPS 2023 | 25.30 | 17.14 | 16.09 | **15.67** | **15.51** |
-| EAC | ICLR 2025 | 26.25 | 16.78 | 16.19 | 15.88 | 15.76 |
-| SC-SAMG | Sensors 2026 | – | 17.69 | 17.61 | 17.58 | 17.55 |
-| **Ours** | | **17.20** | **16.14** | **15.91** | 15.76 | 15.71 |
+| PCA embedding | arXiv 2024 | 23.40 ± 1.60 | 20.57 ± 0.77 | 18.39 ± 0.63 | 16.21 ± 0.72 | 15.90 ± 0.80 |
+| SCPT | DMKD 2024 | 23.45 ± 0.32 | 23.04 ± 1.30 | 21.54 ± 1.52 | 20.21 ± 1.43 | 16.89 ± 0.75 |
+| Cini et al. | NeurIPS 2023 | 27.24 ± 1.39 | 16.64 ± 0.49 | 15.75 ± 0.31 | 15.34 ± 0.30 | **15.11** ± 0.28 |
+| EAC | ICLR 2025 | 25.57 ± 0.91 | 16.30 ± 0.34 | 15.65 ± 0.39 | 15.37 ± 0.39 | 15.13 ± 0.55 |
+| SC-SAMG | Sensors 2026 | – | 16.86 ± 0.75 | 16.78 ± 0.74 | 16.74 ± 0.75 | 16.75 ± 0.77 |
+| **Ours** | | **16.57** ± 0.51 | **15.62** ± 0.41 | **15.41** ± 0.41 | **15.26** ± 0.41 | 15.23 ± 0.46 |
 
 ## 4. Ablation (12 → 12 steps, seed 0)
 
@@ -217,7 +217,7 @@ In this backbone computed identity also memorises the training sensors: plain PC
 
 ## 7. Limitations and next steps
 
-One training seed. Two datasets for the unseen-sensor study; PEMS03 and PEMS07 exist only for the full-history profile. Running: draws 2 and 3 of the unseen sensors for every method in section 3. Next: ablation rows for window training and raw vs relative profile; unseen ratio 10 / 30 / 50 %; PEMS03/07.
+One training seed (3 draws of unseen sensors). Two datasets for the unseen-sensor study; PEMS03 and PEMS07 exist only for the full-history profile. With 7 days or more, the methods that fit each new sensor (Cini et al., EAC) match or slightly beat ours. Next: ablation rows for window training and raw vs relative profile; unseen ratio 10 / 30 / 50 %; PEMS03/07.
 
 ## Code
 
