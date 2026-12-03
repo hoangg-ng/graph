@@ -4,6 +4,7 @@
 !/README.md
 !/research_design.md
 !/experiment_log.md
+!/PROTOCOL_V2.md
 !/MAGE_MS/
 
 # environment, data and large binaries (rebuild with setup_env.sh / prep.py)
