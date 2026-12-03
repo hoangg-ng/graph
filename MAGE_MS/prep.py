@@ -66,7 +66,7 @@ def prepare_v2(name, raw, start, freq_min, out_root, max_seq=288, horizon=12, tr
                 'normalisation statistics include zeros (v1 policy) and skip NaN; NaN inputs become 0 after '
                 'normalisation (= training mean)',
                 raw_sha256=hashlib.sha256(raw.tobytes()).hexdigest(), source=source)
-    json.dump(meta, open(os.path.join(out, 'meta.json'), 'w'), indent=1)
+    protocol.dump_json(meta, os.path.join(out, 'meta.json'), indent=1)
     print(f'{name}: T={T} N={N} F={F} | b1={b1} ({meta["b1_time"]}) b2={b2} ({meta["b2_time"]}) | '
           f'train/val/test {len(idx_tr)}/{len(idx_va)}/{len(idx_te)} | {D} complete training days, '
           f'history anchor {anchor} ({meta["history_anchor_time"]})')

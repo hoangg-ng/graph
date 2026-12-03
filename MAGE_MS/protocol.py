@@ -165,7 +165,8 @@ def load_v2(data_dir, dataset, holdout=0.0, hold_seed=123):
       raw    (T, N, F) float32: raw observed channels (identity features that need physical units)
       mean, std (F,): normalisation statistics; idx_train / idx_val / idx_test; hold (N,) bool; meta."""
     d = os.path.join(data_dir if os.path.isabs(data_dir) else os.path.join(ROOT, data_dir), dataset)
-    meta = json.load(open(os.path.join(d, 'meta.json')))
+    with open(os.path.join(d, 'meta.json')) as f:
+        meta = json.load(f)
     if meta.get('protocol') != PROTOCOL_VERSION:
         raise ValueError(f'{d} is not a protocol-{PROTOCOL_VERSION} dataset')
     z = np.load(os.path.join(d, 'raw.npz'))

@@ -220,12 +220,14 @@ def hourly_identity(data, train_end, mask, kind='raw', unseen_days=0, scale=(0.0
     return torch.tensor(np.nan_to_num(E), dtype=torch.float32)
 
 
-def build(kind, data, train_end, mask=None, dev='cuda', seed=0, k=8, unseen_days=0, scale=(0.0, 1.0), hist_end=0):
+def build(kind, data, train_end, mask=None, dev='cuda', seed=0, k=8, unseen_days=0, scale=(0.0, 1.0), hist_end=0,
+          std_ref=None):
+    # std_ref (v2): bool mask of the nodes whose statistics standardise the columns (hourly_identity always uses mask)
     if kind in ('hraw', 'hrel'):
         return hourly_identity(data, train_end, np.ones(data.shape[1], bool) if mask is None else mask,
                                kind[1:], unseen_days, scale, hist_end)
     if kind == 'pca':
-        return pca_embedding(data, train_end, mask, k=k)
+        return pca_embedding(data, train_end, mask, k=k, std_ref=std_ref)
     if kind == 'scpt':
         return scpt_embedding(data, train_end, mask, dev=dev, seed=seed, unseen_days=unseen_days)
     raise ValueError(kind)
@@ -356,6 +358,13 @@ class WindowIdentity:
         j = torch.cdist(short[un], short[kn]).argmin(1)
         out = full.clone(); out[un] = full[kn[j]]
         return out
+
+    def window_steps(self, unseen_days=0, hist_end=0):
+        """Time-step window [lo, hi) that eval_identity(unseen_days, hist_end) reads for the unseen sensors (0 = full)."""
+        if unseen_days == 0:
+            return self.s0, self.s0 + self.D * self.spd
+        d0 = self.D - hist_end - unseen_days
+        return self.s0 + d0 * self.spd, self.s0 + (d0 + unseen_days) * self.spd
 
     def eval_identity(self, unseen_days=0, hist_end=0):                    # -1 = no days (prior)
         k = torch.full((self.N,), self.D, dtype=torch.long)

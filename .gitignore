@@ -28,3 +28,5 @@ __pycache__/
 /MAGE_MS/others/STAEformer/
 /MAGE_MS/others/ASTGCN-r-pytorch/
 /MAGE_MS/others/logs/
+/MAGE_MS/results/v2_smoke/
+/MAGE_MS/results/v2/jobs.json
