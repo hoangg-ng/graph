@@ -32,6 +32,21 @@ and regulariser. EAC's U rows and Cini's rows for held-out nodes receive no grad
 the mean). Arms with graph experts or structure (`mage`, `lite_cof`, `lite_road`, `lite_r*`) do mix nodes, so
 `train.py` prints a warning when they are combined with `--holdout`. They are not part of this study.
 
+### Pilot (2026-12-03, `results/v2/PEMS0x_ours_h123_s0*.json`, part of the final run set)
+
+Ours, draw 123, seed 0, v2 protocol with `--log_val_legacy 1`. This checks how much the validation leak (issue 1)
+changed model selection for one model. It is not a result table.
+
+| Dataset | epochs (stop) | best epoch, seen-only val | best epoch, legacy (leaky) val | legacy − seen val MAE over epochs (mean / min / max) |
+|---|---|---|---|---|
+| PEMS04 | 226 (patience) | 196 (18.422) | 196 | −0.017 / −0.105 / +0.100 |
+| PEMS08 | 300 (max epochs) | 299 (13.498) | 296 | +0.020 / −0.066 / +0.059 |
+
+For this model the leak moved the validation MAE by at most about 0.1 and changed the selected epoch by 0 (PEMS04) and 3
+(PEMS08). Other methods and draws can differ, so all runs log this. PEMS08 reached the 300-epoch cap, so the common
+budget also binds for Ours there. Time per epoch when alone on a GPU: 1.8–2.3 s (v1 logged 16–17 s with thread workers
+sharing a GPU).
+
 ## 2. Protocol rules
 
 * **Indices.** Origin t uses inputs [t−L+1, t] and targets [t+1, t+H]. All windows are half-open.
