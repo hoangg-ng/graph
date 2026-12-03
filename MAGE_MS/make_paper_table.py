@@ -1,6 +1,6 @@
-"""Paper main table: published methods vs ours (final), unseen sensors, 12 -> 12 steps, seed 0.
+"""ARCHIVED (2026-12-02: the paper shows Table 2 only, make_samebb_table.py). Table 1: published methods, each in its own model, vs ours, unseen sensors, 12 -> 12 steps, seed 0.
 Every method is scored the same way: its final 12-step forecast of each unseen sensor against that sensor's measured
-flow (masked MAE / RMSE / MAPE). -> results/main12/paper_table.md"""
+flow (masked MAE / RMSE / MAPE). -> results/archive_table1/paper_table.md"""
 import json, os
 
 R = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +31,10 @@ def mage(v, ds):
     return d['unseen_all'] if d else None
 
 
+def no0(u):
+    return {k: v for k, v in u.items() if k != '0'} if u else u
+
+
 def scpt(ds):
     u = {}
     for k in ('1', '3', '7'):
@@ -40,18 +44,18 @@ def scpt(ds):
     return u
 
 
-ROWS = [  # published methods built for sensors / locations without training data; name, venue, mechanism, getter
-    ('IGNNK', 'AAAI 2021', 'kriging from road neighbours, random node masking', lambda ds: bench('ignnk', ds)),
-    ('INCREASE', 'WWW 2023', 'kriging from top-K neighbours under several relations', lambda ds: {}),  # hidden: our INCREASE port is broken (PEMS08 unseen 83-106)
-    ('KITS', 'AAAI 2025', 'kriging with virtual nodes in training', lambda ds: bench('kits', ds)),
-    ('Frigate', 'KDD 2023', 'road-graph position embedding, gated GNN', lambda ds: bench('frigate', ds)),
-    ('STSM', 'IJCAI 2024', 'selective masking + contrastive learning', lambda ds: bench('stsm', ds)),
-    ('ST-FiT', 'AAAI 2025', 'temporal augmentation + graph topology learning', lambda ds: bench('stfit', ds)),
-    ('SC-SAMG', 'Sensors 2026', 'meta-graph learning from a short support set', lambda ds: bench('scsamg', ds)),
+ROWS = [  # published methods for the same setting: a new sensor with 0-7 days of its own data, forecasting
     ('SCPT', 'DMKD 2024', 'contrastive encoder of k days', scpt),
     ('PCA embedding', 'arXiv 2024', 'PCA of k days of daily curves', lambda ds: mage('pca', ds)),
+    ('SC-SAMG', 'Sensors 2026', 'meta-graph learning from a k-day support set', lambda ds: no0(bench('scsamg', ds))),  # needs a support set; paper has no 0-day case
+    ('Embedding fine-tuning (Cini et al.)', 'NeurIPS 2023', 'new embedding rows fitted on k days, clustering regulariser', lambda ds: bench('cini', ds)),
+    ('EAC', 'ICLR 2025', 'new low-rank prompt rows fitted on k days, backbone frozen', lambda ds: bench('eac', ds)),
+    ('Chronos-Bolt (zero-shot)', 'TMLR 2024', 'pretrained time-series model on the sensor\'s own k days + 12 readings', lambda ds: bench('chronos_chronos-bolt-base', ds)),
     ('Ours', '', 'relative profile of k days, window training, network-mean prior', lambda ds: mage('ours_prior', ds)),
 ]
+# Methods for locations without a sensor (kriging / unobserved-location forecasting: IGNNK, INCREASE, KITS, Frigate,
+# STSM, ST-FiT) solve a different task and are not in this table; plug-ins and partial results: others/unseen/,
+# others/results/bench/.
 
 
 def table(metric, title, ds):
@@ -85,7 +89,7 @@ for ds in DS:
         out += t_ + ['']
         if m == 0:
             mae += t_ + ['']
-open(os.path.join(R, 'results/main12/paper_table.md'), 'w').write('\n'.join(out) + '\n')
+open(os.path.join(R, 'results/archive_table1/paper_table.md'), 'w').write('\n'.join(out) + '\n')
 
 
 def latex(metric=0):
@@ -117,5 +121,5 @@ def latex(metric=0):
     return '\n'.join(T) + '\n'
 
 
-open(os.path.join(R, 'results/main12/paper_table.tex'), 'w').write(latex())
+open(os.path.join(R, 'results/archive_table1/paper_table.tex'), 'w').write(latex())
 print('\n'.join(mae))

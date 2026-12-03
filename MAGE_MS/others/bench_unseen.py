@@ -174,6 +174,8 @@ def main():
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--epochs', type=int, default=None)
     p.add_argument('--fit_steps', type=int, default=400)
+    p.add_argument('--resume', type=int, default=1, help='1 = save a checkpoint every epoch and resume from it')
+    p.add_argument('--smoke', type=int, default=0, help='>0: test run, this many batches, 1 epoch, nothing saved')
     a = p.parse_args()
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
@@ -201,6 +203,7 @@ def main():
         T_ = dict(lr=1e-3, wd=0.0, bs=64, epochs=100, patience=20, clip=None); T_.update(getattr(mod, 'TRAIN', {}))
         opt = torch.optim.Adam(model.parameters(), lr=T_['lr'], weight_decay=T_['wd'])
         bs, epochs, patience, clip = T_['bs'], T_['epochs'], T_['patience'], T_['clip']
+        node_param = getattr(mod, 'NODE_PARAMS', None)     # transductive plug-in: per-sensor rows fitted on k days
 
         def run(x):
             return model(x) * std + mean
@@ -269,8 +272,20 @@ def main():
                 x, y = batch(ix, live if mask_all else torch.ones(N, device=dev)); P.append(run(x)); Y.append(y)
         return torch.cat(P), torch.cat(Y)
 
-    best, state, wait, t0 = 1e9, None, 0, time.time()
-    for ep in range(epochs):
+    best, state, wait, t0, ep0 = 1e9, None, 0, time.time(), 0
+    if a.smoke:
+        epochs, a.resume = 1, 0
+        idx = {k: v[:a.smoke * bs] for k, v in idx.items()}
+    ck = f'{HERE}/results/bench/ckpt/{a.model.replace("ext:", "")}_{a.dataset}_s{a.seed}.pt'
+    if a.resume and os.path.exists(ck):
+        c = torch.load(ck, map_location=dev, weights_only=False)
+        model.load_state_dict(c['model']); opt.load_state_dict(c['opt'])
+        if sched and c['sched']:
+            sched.load_state_dict(c['sched'])
+        best, state, wait, ep0 = c['best'], c['state'], c['wait'], c['ep'] + 1
+        print(f'resumed from epoch {ep0} (best {best:.3f}, wait {wait})', flush=True)
+    stop, ep = bool(patience) and wait >= patience, ep0 - 1
+    for ep in range(ep0, ep0 if stop else epochs):
         model.train(); L = []
         for ix in idx['train'][torch.randperm(len(idx['train']), device=dev)].split(bs):
             m = live
@@ -297,7 +312,12 @@ def main():
             best, wait, state = v, 0, {k: t.detach().clone() for k, t in model.state_dict().items()}
         else:
             wait += 1
-        print(f'ep {ep + 1} train {np.mean(L):.3f} val {v:.3f} best {best:.3f} {(time.time() - t0) / (ep + 1):.1f}s/ep', flush=True)
+        print(f'ep {ep + 1} train {np.mean(L):.3f} val {v:.3f} best {best:.3f} {(time.time() - t0) / (ep + 1 - ep0):.1f}s/ep', flush=True)
+        if a.resume:
+            os.makedirs(os.path.dirname(ck), exist_ok=True)
+            torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict() if sched else None,
+                            best=best, state=state, wait=wait, ep=ep), ck + '.tmp')
+            os.replace(ck + '.tmp', ck)
         if patience and wait >= patience:
             break
     model.load_state_dict(state)
@@ -317,7 +337,8 @@ def main():
         res = {d: m for d in ('0', '1', '3', '7', 'full')}
         res['krig'] = unseen_metrics(krig=True)[0]
     else:
-        params = [model.nodevec1, model.nodevec2] if node_param == 'nodevec' else [getattr(model, node_param)]
+        params = ([model.nodevec1, model.nodevec2] if node_param == 'nodevec' else
+                  [getattr(model, n_) for n_ in node_param] if isinstance(node_param, (list, tuple)) else [getattr(model, node_param)])
         rows = lambda P_: P_[:, hc] if P_.shape[0] != N else P_[hc]           # nodevec2 is (10, N)
         st0 = {k: t.clone() for k, t in model.state_dict().items()}
         for d in ('0', '1', '3', '7', 'full'):
@@ -356,6 +377,8 @@ def main():
                     ix = tr_ix[torch.randint(0, len(tr_ix), (min(32, len(tr_ix)),), generator=g2).to(dev)]
                     x, y = batch(ix, full_mask)
                     l2 = masked_metrics(run(x)[..., hc], y[..., hc])[0]
+                    if ext is not None and hasattr(ext, 'fit_loss'):              # method's own regulariser on new rows
+                        l2 = l2 + ext.fit_loss(hc)
                     o2.zero_grad(set_to_none=True); l2.backward()
                     for mk, P_ in zip(masks, params):
                         P_.grad.mul_(mk)
@@ -374,6 +397,9 @@ def main():
             m, seen = unseen_metrics()
             res[d] = m
             print(f'days {d}: unseen MAE {m[0]:.3f} RMSE {m[1]:.3f} MAPE {m[2]:.2f}', flush=True)
+    if a.smoke:
+        print('smoke unseen', {d: round(v[0], 3) for d, v in res.items()}, flush=True)
+        return
     os.makedirs(f'{HERE}/results/bench', exist_ok=True)
     a.model = a.model.replace('ext:', '')
     json.dump(dict(model=a.model, dataset=a.dataset, seed=a.seed, best_val=best, epochs_run=ep + 1, seen_mae=seen,

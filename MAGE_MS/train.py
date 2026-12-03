@@ -33,6 +33,18 @@ def masked_metrics(pred, y):
     return mae, rmse, mape
 
 
+def _end_summary(ends, first, rest):
+    """2026-12-02: per history-end results and their average (0 d / full do not depend on the end)."""
+    if len(ends) == 1:
+        return {}
+    by = {str(ends[0]): first, **{str(e): v for e, v in rest.items()}}
+    avg = {}
+    for d, v in first.items():
+        vs = [by[str(e)][d] for e in ends if d in by[str(e)]]
+        avg[d] = [float(np.mean([x[i] for x in vs])) for i in range(len(v))]
+    return dict(unseen_all_ends=by, unseen_all_avg=avg)
+
+
 def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs in one process)
     p = argparse.ArgumentParser()
     p.add_argument('--dataset', default='PEMS08')
@@ -57,8 +69,9 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     p.add_argument('--switch_at', type=int, default=0,
                    help='method B (arm mage): after this epoch, if every block\'s graph entropy > 0.99, replace the '
                         'graph experts by the slim mean term (keep all other weights) and continue')
-    p.add_argument('--identity', default='learned', choices=['learned', 'profile', 'none', 'pca', 'scpt', 'hraw', 'hrel', 'wpca', 'wpcarel', 'whraw'],
-                   help='step 8 only: sensor identity = learned embedding, computed profile, none, or the PCA / SCPT baselines (id_features.py)')
+    p.add_argument('--identity', default='learned', choices=['learned', 'profile', 'none', 'pca', 'scpt', 'hraw', 'hrel', 'wpca', 'wpcarel', 'whraw', 'eac', 'cini', 'scsamg'],
+                   help='step 8 only: sensor identity = learned embedding, computed profile, none, or the PCA / SCPT baselines (id_features.py); '
+                        'cini = learned + Cini et al. clustering regulariser; scsamg = SC-SAMG support encoder + FO-MAML (samg_bb.py)')
     p.add_argument('--profile_days', type=int, default=0,
                    help='computed profile from only the last N days of the training span (0 = whole span)')
     p.add_argument('--unseen_days', type=int, default=0,
@@ -75,12 +88,19 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     p.add_argument('--id_kmax', type=int, default=7, help='window training: longest short window (days)')
     p.add_argument('--id_pfull', type=float, default=0.3, help='window training: probability of the whole training span')
     p.add_argument('--eval_finetune', type=int, default=0,
-                   help='--eval_ckpt with identity learned: fit only the unseen sensors\' embedding rows on their last k days '
-                        '(rest frozen) for this many steps; rows start from the known sensors\' mean embedding')
+                   help='--eval_ckpt with identity learned / eac: fit only the unseen sensors\' rows (learned: embedding; eac: '
+                        'prompt factor U) on their last k days, rest frozen, at most this many steps; rows start from the known '
+                        'sensors\' mean')
+    p.add_argument('--ft_lrs', default='0.003,0.01,0.03',
+                   help='2026-12-02 fine-tune: learning rates tried; each fit early-stops on the last 20 %% of the k-day windows '
+                        '(checked every 25 steps, patience 4) and the lr with the lowest held-out MAE is kept')
     p.add_argument('--holdout', type=float, default=0.0,
                    help='unseen-sensor test: fraction of sensors excluded from training (loss and network average)')
     p.add_argument('--log_graph', type=int, default=0, help='step 8 only: print graph entropy after every epoch')
     p.add_argument('--tf32', type=int, default=0, help='1: TF32 matmuls (Ampere+; faster, ~1e-3 relative precision)')
+    p.add_argument('--hold_seed', type=int, default=123, help='2026-12-02: random draw of the held-out (unseen) sensors')
+    p.add_argument('--hist_ends', default='0', help='2026-12-02 eval: comma list e; the k-day history ends e days before the '
+                   'end of training (each e evaluated; results per e and averaged)')
     p.add_argument('--eval_ckpt', default='', help='2026-11-18: skip training; load this checkpoint and test unseen sensors at each --eval_days')
     p.add_argument('--eval_days', default='0,1,3,7,full',
                    help='unseen-sensor history for --eval_ckpt: 0 = no data (identity = mean of known sensors), k days, full')
@@ -114,10 +134,15 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                                 (e.iloc[:, 0].values, e.iloc[:, 1].values))
     hold = None
     if a.holdout > 0:
-        rng = np.random.default_rng(123)
+        rng = np.random.default_rng(a.hold_seed)
         hold = np.zeros(N, bool); hold[rng.choice(N, int(round(a.holdout * N)), replace=False)] = True
     prof = streams.sensor_profile(z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, days=a.profile_days) if a.identity == 'profile' else None
-    if a.identity in ('pca', 'scpt', 'hraw', 'hrel'):  # baselines / 2026-11-18 raw vs network-relative from published inductive methods, same slot as the profile
+    scpt_state = None
+    if a.identity == 'scpt':                   # 2026-12-02: keep the SCPT encoder so test histories can be re-embedded
+        import id_features
+        prof, scpt_state = id_features.scpt_embedding(z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, dev=dev,
+                                                      seed=a.seed, unseen_days=a.unseen_days, return_state=True)
+    elif a.identity in ('pca', 'scpt', 'hraw', 'hrel'):  # baselines / 2026-11-18 raw vs network-relative from published inductive methods, same slot as the profile
         import id_features
         prof = id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, dev=dev, seed=a.seed,
                                  unseen_days=a.unseen_days, scale=(mean, std))
@@ -161,7 +186,28 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[1, 30, 50, 70, 90, 130, 170, 210, 250, 290, 300], gamma=0.5)
     bias = torch.zeros(3, margs.recur_num, device=dev)
 
-    def predict(split):
+    sct = None
+    if a.identity == 'scsamg':                 # 2026-12-02 SC-SAMG port: support-set tasks, FO-MAML (samg_bb.py)
+        import samg_bb
+        sct = samg_bb.SupportTasks(data, flow, int(idx['train'][-1]) + 1, hold, a.seq_len, a.horizon, mean, std, a.seed, dev)
+    cini_rows = None
+    if a.identity == 'cini':                   # 2026-12-02 Cini et al. (NeurIPS 2023): regulariser on the known sensors' rows
+        # Same as others/unseen/cini.py (K = 10, lambda 0.5 after 5 warm-up epochs, K-means centroids + S = cdist(V, C) at
+        # epoch 5, Gumbel 'gt' estimator, tau x0.97 per epoch from 1, fit: centroids fixed, lambda 10 on the new rows,
+        # new V and S rows fitted). Deviations: V = our 128-d learned prompt (paper 32-d); backbone optimiser for all
+        # parameters (Adam 0.02, wd 1e-4 incl. C and S; official wd 0, lr 3e-3); fitting uses this file's fine-tune
+        # protocol (lr grid, early stopping, rows start at the known mean) like every fitting row; uniform noise
+        # clamped to [1e-10, 1 - 1e-7] before the double log.
+        cini_rows = torch.arange(N, device=dev) if hold is None else torch.from_numpy(np.where(~hold)[0]).to(dev)
+        CINI_WARM, CINI_LAM, CINI_LAM_FIT, CINI_DECAY = 5, 0.5, 10.0, 0.97   # official warm-up / lambda / fit lambda / tau decay
+
+    def predict(split, sc_k='val', sc_end=0):
+        if sct is not None:                    # SC-SAMG: adapt on the support (val: known sensors' last 7 days), forecast
+            with sct.deployed(model, sc_k, bias, sc_end):
+                return predict_(split)
+        return predict_(split)
+
+    def predict_(split):
         if win is not None:
             model.profile.copy_(eval_prof)             # evaluation: fixed identities (unseen sensors: last k days only)
         model.eval(); P, Y = [], []
@@ -176,49 +222,122 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
         model.load_state_dict(ck['state']); bias = ck['bias']
         hc = torch.from_numpy(np.where(hold)[0]).to(dev)
         kmask = torch.from_numpy(~hold).to(dev)
-        def ident(k):                          # identity with unseen sensors from their last k days (0 = all days)
-            if win is not None:
-                return win.eval_identity(k)
+        ends = [int(v) for v in a.hist_ends.split(',')]
+        prof0 = model.profile.clone() if hasattr(model, 'profile') and model.profile is not None else None
+        def ident(k, e=0):                     # identity with unseen sensors from their last k days (0 = all days)
+            if win is not None:                # e: the k days end e days before the end of training
+                return win.eval_identity(k, e)
             if a.identity in ('hraw', 'hrel') and k < 0:
                 return None
             if a.identity in ('hraw', 'hrel'):
                 return id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, ~hold, dev=dev, seed=a.seed,
-                                         unseen_days=k, scale=(mean, std)).to(dev)
-            return None if k else model.profile.clone()   # pca / scpt / profile: whole span only
+                                         unseen_days=k, scale=(mean, std), hist_end=e).to(dev)
+            if a.identity == 'scpt' and ck.get('scpt'):
+                return id_features.scpt_identity(ck['scpt'], z['data'], int(idx['train'][-1]) + 1, ~hold, prof0, k, e, dev=dev)
+            return None if k else prof0.clone()   # pca / scpt (old checkpoints) / profile: whole span only
         out, out_all = {}, {}                  # unseen MAE; unseen [MAE, RMSE, MAPE]
-        if a.identity == 'learned' and a.eval_finetune:   # baseline: fit the new sensors' embedding on their k days
-            emb = model.prompt.spatial_prompt
+        if a.identity == 'scsamg':             # adapt on each k-day support ending e days early (no 0-day case in SC-SAMG)
+            ends_out = {}
+            for e, d in [(e, d) for e in ends for d in a.eval_days.split(',') if d != '0' and not (e and d == 'full')]:
+                P, Y = predict('test', sc_k=d, sc_end=e)
+                mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]
+                if e == ends[0]:
+                    out[d] = mm[0]; out_all[d] = mm
+                else:
+                    ends_out.setdefault(e, {})[d] = mm
+                print(f'scsamg days {d} end {e}: unseen MAE {mm[0]:.3f}', flush=True)
+            json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, unseen_mae=out, unseen_all=out_all,
+                           hold_seed=a.hold_seed, **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
+            return
+        if a.identity in ('learned', 'eac', 'cini') and a.eval_finetune:   # baseline: fit the new sensors' rows on their k days
+            rows_p = model.prompt.spatial_prompt if a.identity in ('learned', 'cini') else model.eac_U
+            rows = [rows_p] + ([model.cini_S] if a.identity == 'cini' else [])   # cini: embedding V and assignment S rows
             st0 = {k_: v.clone() for k_, v in model.state_dict().items()}
             t_end = int(idx['train'][-1]) + 1
-            for d in a.eval_days.split(','):
+            ft_log = {}
+
+            def heldout(ix_):
+                with torch.no_grad():
+                    E_, n_ = 0.0, 0
+                    for ch in ix_.split(64):
+                        x_, y_ = batch(ch)
+                        o_ = model(x_, bias=bias); o_ = o_[0] if isinstance(o_, tuple) else o_
+                        E_ += masked_metrics((o_[..., 0] * std + mean)[..., hc], y_[..., hc])[0].item() * len(ch); n_ += len(ch)
+                return E_ / n_
+
+            ends_out = {}
+            for e, d in [(e, d) for e in ends for d in a.eval_days.split(',') if not (e and d in ('0', 'full'))]:
+                if e != ends[0] and e not in ends_out:
+                    ends_out[e] = {}
                 model.load_state_dict(st0)
                 with torch.no_grad():
-                    emb[hc] = emb[kmask].mean(0)
+                    for r_ in rows:
+                        r_[hc] = r_[kmask].mean(0)
                 if d != '0':
-                    lo = 0 if d == 'full' else t_end - int(d) * 288
-                    ixs = idx['train'][(idx['train'] - (a.seq_len - 1) >= lo) & (idx['train'] + a.horizon < t_end)]
+                    hi = t_end - e * 288                   # 2026-12-02: k days ending e days before the end of training
+                    lo = 0 if d == 'full' else hi - int(d) * 288
+                    ixs = idx['train'][(idx['train'] - (a.seq_len - 1) >= lo) & (idx['train'] + a.horizon < hi)]
+                    ntr = max(1, int(0.8 * len(ixs))); tr_ix, va_ix = ixs[:ntr], ixs[ntr:] if len(ixs) > ntr else ixs[-1:]
                     for p_ in model.parameters():
                         p_.requires_grad_(False)
-                    emb.requires_grad_(True)
-                    o2 = torch.optim.Adam([emb], lr=1e-2)
-                    rowmask = torch.zeros_like(emb); rowmask[hc] = 1
-                    g2 = torch.Generator(device='cpu').manual_seed(a.seed)
+                    for r_ in rows:
+                        r_.requires_grad_(True)
+                    rowmasks = [torch.zeros_like(r_) for r_ in rows]
+                    for m_ in rowmasks:
+                        m_[hc] = 1
                     model.eval()
-                    for _ in range(a.eval_finetune):
-                        ix = ixs[torch.randint(0, len(ixs), (min(a.bs, len(ixs)),), generator=g2).to(dev)]
-                        x, y = batch(ix)
-                        o = model(x, bias=bias)
-                        o = o[0] if isinstance(o, tuple) else o
-                        l2 = masked_metrics((o[..., 0] * std + mean)[..., hc], y[..., hc])[0]
-                        o2.zero_grad(set_to_none=True); l2.backward(); emb.grad.mul_(rowmask); o2.step()
+                    best = (heldout(va_ix), [r_.detach().clone() for r_ in rows], 'none')     # not fitting at all is a candidate too
+                    for lr_ in [float(v) for v in a.ft_lrs.split(',')]:
+                        with torch.no_grad():
+                            for r_ in rows:
+                                r_[hc] = r_[kmask].mean(0)            # every lr starts from the same rows
+                        o2 = torch.optim.Adam(rows, lr=lr_)
+                        g2 = torch.Generator(device='cpu').manual_seed(a.seed)
+                        bv, bw, wait = heldout(va_ix), [r_.detach().clone() for r_ in rows], 0
+                        for step in range(a.eval_finetune):
+                            ix = tr_ix[torch.randint(0, len(tr_ix), (min(a.bs, len(tr_ix)),), generator=g2).to(dev)]
+                            x, y = batch(ix)
+                            o = model(x, bias=bias)
+                            o = o[0] if isinstance(o, tuple) else o
+                            l2 = masked_metrics((o[..., 0] * std + mean)[..., hc], y[..., hc])[0]
+                            if a.identity == 'cini':   # Cini App. A: regulariser kept on the new rows, centroids fixed, lambda 10
+                                l2 = l2 + CINI_LAM_FIT * model.cini_loss(hc)
+                            o2.zero_grad(set_to_none=True); l2.backward()
+                            for r_, m_ in zip(rows, rowmasks):
+                                r_.grad.mul_(m_)
+                            o2.step()
+                            if step % 25 == 24:
+                                v_ = heldout(va_ix)
+                                if v_ < bv:
+                                    bv, bw, wait = v_, [r_.detach().clone() for r_ in rows], 0
+                                else:
+                                    wait += 1
+                                    if wait >= 4:
+                                        break
+                        if bv < best[0]:
+                            best = (bv, bw, lr_)
+                    with torch.no_grad():
+                        for r_, b_ in zip(rows, best[1]):
+                            r_.copy_(b_)
+                    ft_log[d if e == ends[0] else f'{d}@{e}'] = dict(heldout_mae=best[0], lr=best[2])
                 P, Y = predict('test')
-                mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]; out[d] = mm[0]; out_all[d] = mm
-                print(f'finetune days {d}: unseen MAE {out[d]:.3f}', flush=True)
+                mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]
+                if e == ends[0]:
+                    out[d] = mm[0]; out_all[d] = mm
+                else:
+                    ends_out[e][d] = mm
+                print(f'finetune days {d} end {e}: unseen MAE {mm[0]:.3f} {ft_log.get(d if e == ends[0] else f"{d}@{e}", "")}', flush=True)
             json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, finetune_steps=a.eval_finetune,
-                           unseen_mae=out, unseen_all=out_all), open(a.out, 'w'))
+                           ft_lrs=a.ft_lrs, fit=ft_log, unseen_mae=out, unseen_all=out_all, hold_seed=a.hold_seed,
+                           **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
             return
-        for d in a.eval_days.split(','):
-            if a.identity in ('learned', 'none'):
+        ends_out = {}
+        for e, d in [(e, d) for e in ends for d in a.eval_days.split(',') if not (e and (d in ('0', 'full') or d.startswith('nn')))]:
+            if e != ends[0]:
+                if a.identity in ('learned', 'none', 'eac', 'cini'):
+                    continue
+                ends_out.setdefault(e, {})
+            if a.identity in ('learned', 'none', 'eac', 'cini'):
                 if d != a.eval_days.split(',')[0]:
                     out[d] = out[a.eval_days.split(',')[0]]; out_all[d] = out_all[a.eval_days.split(',')[0]]; continue
             elif d.startswith('nn'):           # baseline: copy the nearest known sensor's identity (window models)
@@ -227,7 +346,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                 E = win.nearest_known(int(d[2:]))
                 model.profile.copy_(E); eval_prof = E
             else:
-                E = ident(0 if d in ('0', 'full') else int(d))
+                E = ident(0 if d in ('0', 'full') else int(d), e)
                 if E is None:
                     continue
                 if d == '0' and win is not None and (a.id_p0 or a.id_shrink):
@@ -237,22 +356,42 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                 model.profile.copy_(E)
                 eval_prof = E                  # predict() re-copies eval_prof for window models
             P, Y = predict('test')
-            mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]; out[d] = mm[0]; out_all[d] = mm
-            print(f'eval days {d}: unseen MAE {out[d]:.3f}', flush=True)
-        json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, unseen_mae=out, unseen_all=out_all), open(a.out, 'w'))
+            mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]
+            if e == ends[0]:
+                out[d] = mm[0]; out_all[d] = mm
+            else:
+                ends_out[e][d] = mm
+            print(f'eval days {d}' + (f' end {e}' if len(ends) > 1 else '') + f': unseen MAE {mm[0]:.3f}', flush=True)
+        json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, unseen_mae=out, unseen_all=out_all,
+                       hold_seed=a.hold_seed, **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
         return
     best, best_state, wait, ep_times, log = float('inf'), None, 0, [], []
     torch.cuda.reset_peak_memory_stats(dev)
     for ep in range(a.epochs):
         model.train(); t0 = time.time(); losses = []
+        if cini_rows is not None:              # official epoch hooks: tau x0.97 every epoch; K-means centroids after warm-up
+            with torch.no_grad():
+                model.cini_tau.mul_(CINI_DECAY).clamp_(min=1e-4)
+            if ep == CINI_WARM:
+                model.cini_init_centroids(cini_rows, a.seed)
         perm = idx['train'][torch.randperm(len(idx['train']), device=dev)]
         for ix in perm.split(a.bs):
             x, y = batch(ix)
+            if sct is not None:                # SC-SAMG: episodic FO-MAML step (META_BATCH support tasks, 3 inner steps each)
+                opt.zero_grad(set_to_none=True)
+                losses.append(sct.meta_step(model, x, y, bias, train_cols, lambda p_, y_: masked_metrics(p_, y_)[0]))
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5)
+                opt.step()
+                continue
             if win is not None and a.id_window:
                 model.profile.copy_(win.sample())      # training: identity from a random short window, per sensor
             out, counts = model(x, bias=bias)
             loss = masked_metrics((out[..., 0] * std + mean)[..., train_cols], y[..., train_cols])[0]
-            opt.zero_grad(set_to_none=True); loss.backward()
+            opt.zero_grad(set_to_none=True)
+            if cini_rows is not None and ep >= CINI_WARM:      # Cini et al.: lambda = 0.5 after the 5 warm-up epochs
+                (loss + CINI_LAM * model.cini_loss(cini_rows)).backward()
+            else:
+                loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5)
             opt.step()
             if a.lb:
@@ -313,7 +452,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     # best weights + balancing bias, for the routing / regime analyses (re-run predictions later)
     ck = os.path.join(os.path.dirname(os.path.abspath(a.out)), 'ckpt', os.path.basename(a.out).replace('.json', '.pt'))
     os.makedirs(os.path.dirname(ck), exist_ok=True)
-    torch.save({'state': best_state[0], 'bias': best_state[1], 'args': vars(a)}, ck)
+    torch.save({'state': best_state[0], 'bias': best_state[1], 'args': vars(a), 'scpt': scpt_state}, ck)
     json.dump(res, open(a.out, 'w'))
     print(f'TEST MAE {avg[0]:.3f} RMSE {avg[1]:.3f} MAPE {avg[2]:.2f} | epochs {len(log)}', flush=True)
 

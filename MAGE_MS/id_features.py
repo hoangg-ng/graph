@@ -53,7 +53,36 @@ class SCPTEncoder(nn.Module):
         return self.fc(torch.cat([h.mean(-1), h.std(-1), h.amax(-1)], -1))
 
 
-def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0, unseen_days=0):
+def _scpt_short(enc, x, un, unseen_days, hist_end=0, L=576):
+    """SCPT embedding of sensors `un` from the k days ending `hist_end` days before the end of x (2026-12-02)."""
+    hi = x.shape[1] - hist_end * 288
+    last = x[un, hi - unseen_days * 288:hi]                      # (n, k * 288)
+    if unseen_days == 1:
+        crops = [last.repeat(1, 2)]                              # one day, repeated to the 2-day input length
+    else:
+        crops = [last[:, j * 288:j * 288 + L] for j in range(unseen_days - 1)]   # 2-day crops, 1-day stride
+    return torch.stack([enc(c) for c in crops]).mean(0)
+
+
+def scpt_identity(state, data, train_end, mask, E, unseen_days, hist_end=0, dev='cuda'):
+    """Evaluation (2026-12-02): identity E (N, F, from the checkpoint) with the unseen sensors (~mask) re-embedded by the
+    saved SCPT encoder from their k days ending hist_end days before the end of training (k = 0: whole span), using the
+    training-time standardisation, so known rows are unchanged."""
+    enc = SCPTEncoder().to(dev); enc.load_state_dict(state['enc']); enc.eval(); L = state['L']
+    x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)
+    un = torch.from_numpy(np.where(~mask)[0]).to(dev); T = x.shape[1]
+    with torch.no_grad():
+        if unseen_days:
+            R = _scpt_short(enc, x, un, unseen_days, hist_end, L)
+        else:
+            W = x[un, :(T // L) * L].reshape(len(un), T // L, L)
+            R = torch.stack([enc(W[:, j]) for j in range(W.shape[1])]).mean(0)
+    mu, sd = [torch.as_tensor(v, dtype=torch.float32).to(E.device) for v in (state['mu'], state['sd'])]
+    E = E.clone(); E[un.to(E.device)] = torch.nan_to_num((R.to(E.device) - mu) / sd)
+    return E
+
+
+def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0, unseen_days=0, return_state=False):
     g = torch.Generator(device='cpu').manual_seed(seed)
     x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)   # (N, T)
     N, T = x.shape
@@ -83,17 +112,15 @@ def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, ta
         E = torch.stack([enc(W[:, j]) for j in range(W.shape[1])]).mean(0)
         if unseen_days and mask is not None:   # 2026-12-01: unseen sensors embedded from their last k days only
             un = torch.from_numpy(np.where(~mask)[0]).to(dev)
-            last = x[un, T - unseen_days * 288:]                 # (n, k * 288)
-            if unseen_days == 1:
-                crops = [last.repeat(1, 2)]                      # one day, repeated to the 2-day input length
-            else:
-                crops = [last[:, j * 288:j * 288 + L] for j in range(unseen_days - 1)]   # 2-day crops, 1-day stride
-            E[un] = torch.stack([enc(c) for c in crops]).mean(0)
+            E[un] = _scpt_short(enc, x, un, unseen_days, 0, L)
         E = E.cpu().numpy()
+    if return_state:                           # 2026-12-02: keep the encoder + standardisation for re-embedding at test
+        mu, sd = E.mean(0), E.std(0) + 1e-6
+        return _standardise(E), dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L)
     return _standardise(E)
 
 
-def hourly_identity(data, train_end, mask, kind='raw', unseen_days=0, scale=(0.0, 1.0)):
+def hourly_identity(data, train_end, mask, kind='raw', unseen_days=0, scale=(0.0, 1.0), hist_end=0):
     """2026-11-18: does dividing by the network mean give new sensors a better identity from a few days?
     24 values per sensor: log hourly flow profile ('raw') or log(sensor / network mean of the known sensors over the
     same days and hours) ('rel'). Known sensors (mask) use their whole training span; unseen sensors (~mask) use only
@@ -108,15 +135,15 @@ def hourly_identity(data, train_end, mask, kind='raw', unseen_days=0, scale=(0.0
     A = np.log(X + 1) if kind == 'raw' else np.log((X + 1) / (m + 1))
     E = A.mean(0).T                                              # (N, 24), whole span
     if unseen_days:
-        E[~mask] = A[D - unseen_days:].mean(0).T[~mask]          # new sensors: only their last k days
+        E[~mask] = A[D - hist_end - unseen_days:D - hist_end].mean(0).T[~mask]   # new sensors: only their last k days
     E = (E - E[mask].mean(0)) / (E[mask].std(0) + 1e-6)
     return torch.tensor(np.nan_to_num(E), dtype=torch.float32)
 
 
-def build(kind, data, train_end, mask=None, dev='cuda', seed=0, k=8, unseen_days=0, scale=(0.0, 1.0)):
+def build(kind, data, train_end, mask=None, dev='cuda', seed=0, k=8, unseen_days=0, scale=(0.0, 1.0), hist_end=0):
     if kind in ('hraw', 'hrel'):
         return hourly_identity(data, train_end, np.ones(data.shape[1], bool) if mask is None else mask,
-                               kind[1:], unseen_days, scale)
+                               kind[1:], unseen_days, scale, hist_end)
     if kind == 'pca':
         return pca_embedding(data, train_end, mask, k=k)
     if kind == 'scpt':
@@ -240,8 +267,11 @@ class WindowIdentity:
         out = full.clone(); out[un] = full[kn[j]]
         return out
 
-    def eval_identity(self, unseen_days=0):                                # -1 = no days (prior)
+    def eval_identity(self, unseen_days=0, hist_end=0):                    # -1 = no days (prior)
         k = torch.full((self.N,), self.D, dtype=torch.long)
+        s = torch.zeros(self.N, dtype=torch.long)
         if unseen_days:
-            k[torch.from_numpy(~self.mask)] = max(unseen_days, 0)
-        return self._window((self.D - k).to(self.dev), k.to(self.dev))
+            un = torch.from_numpy(~self.mask)
+            k[un] = max(unseen_days, 0)
+            s[un] = self.D - hist_end - max(unseen_days, 0)                 # 2026-12-02: k days ending hist_end days early
+        return self._window(s.to(self.dev), k.to(self.dev))

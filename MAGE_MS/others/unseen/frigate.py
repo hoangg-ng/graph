@@ -77,12 +77,20 @@ N_ANCHORS, GNN_HID, ENC_IN, ENC_HID, DEC_HID, OUT_DIM, NLAYERS, FUTURE = 16, 64,
 def lipschitz_embedding(N, es, ed, ec, m=N_ANCHORS, seed=0):
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import dijkstra
-    D = dijkstra(csr_matrix((ec, (es, ed)), shape=(N, N)), directed=True)
+    G = csr_matrix((ec, (es, ed)), shape=(N, N))
+    D = dijkstra(G, directed=True)
     a = np.random.default_rng(seed).choice(N, m, replace=False)
-    L = (D[a, :] + D[:, a].T).T / 2                      # (N, m): (sp(a_i, v) + sp(v, a_i)) / 2
+    fwd, bwd = D[a, :].T, D[:, a]                        # (N, m): sp(a_i -> v), sp(v -> a_i)
+    # deviation 10: on PEMS04 almost no (anchor, sensor) pair is connected in BOTH directions, so the plain mean of
+    # the two directed distances is inf nearly everywhere (all features equal, then 0/0 = NaN). Use the mean of the
+    # finite directions; if neither is finite, the undirected road distance; only then 1.5 x the largest distance.
+    nf = np.isfinite(fwd).astype(float) + np.isfinite(bwd)
+    L = np.where(nf > 0, (np.nan_to_num(fwd, posinf=0) + np.nan_to_num(bwd, posinf=0)) / np.maximum(nf, 1), np.inf)
+    U = dijkstra(G, directed=False)[a, :].T
+    L = np.where(np.isfinite(L), L, U)
     fin = np.isfinite(L)
     L[~fin] = 1.5 * L[fin].max()
-    return L / L.max()
+    return L / max(L.max(), 1e-9)
 
 
 class FrigateConv(nn.Module):

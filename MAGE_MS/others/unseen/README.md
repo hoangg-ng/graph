@@ -26,3 +26,12 @@ Optional hooks:
   training span). Known sensors always use the whole training span [0, t_end). Called after training, before each
   test. Never read data at or after t_end for any sensor-level feature.
 Rules: no learnable per-sensor parameters (methods must be inductive); no access to test-period targets.
+
+Transductive plug-ins (methods that fit per-sensor parameters for a new sensor on its own k days):
+- `NODE_PARAMS = ['attr', ...]`: module-level list of the model's (N, ...) parameters that hold one row per sensor.
+  These are the only per-sensor learnable parameters allowed. After training, for each k the unseen sensors' rows are
+  reset to the mean of the known rows (k = 0 stops here), then fitted with everything else frozen on the unseen
+  sensors' windows inside their last k days of the training span (Adam lr 1e-2, `--fit_steps` steps, batch 32, early
+  stopping on the last 20 % of those windows). Do not also define `set_unseen_days`.
+- optional `fit_loss(hc)` -> scalar added to the fitting loss (the method's own regulariser on the new rows; hc =
+  indices of the unseen sensors).

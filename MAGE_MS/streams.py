@@ -35,6 +35,7 @@ ARMS = {
     'learned': (SCALES, 'learned'),
 }
 KMAX = 8
+CINI_K = 10        # Cini et al. App. A: K = 10 centroids
 
 
 class GraphOps:
@@ -163,8 +164,23 @@ class MAGEStream(M.MAGE):
         # 'none' = no sensor identity at all.
         self.identity = identity
         self.mean_mask = None                              # unseen-sensor test: average only over training sensors
-        if identity != 'learned':
+        if identity not in ('learned', 'cini'):
             self.prompt.spatial_prompt = nn.Parameter(torch.zeros_like(self.prompt.spatial_prompt), requires_grad=False)
+        if identity == 'cini':    # 2026-12-02 Cini et al. (NeurIPS 2023) clustering regulariser on our learned embedding
+            K_, d_ = CINI_K, model_args.model_dim     # (official init: centroids U(-1/sqrt(d), 1/sqrt(d)), logits U(0, 1))
+            self.cini_C = nn.Parameter(torch.empty(K_, d_).uniform_(-d_ ** -0.5, d_ ** -0.5))
+            self.cini_S = nn.Parameter(torch.empty(N, K_).uniform_(0.0, 1.0))
+            self.register_buffer('cini_tau', torch.tensor(1.0))          # Gumbel temperature (x0.97 per epoch)
+        if identity == 'scsamg':  # 2026-12-02 SC-SAMG support-set encoder (samg_bb.py): r_v = [s_v; GRU(support)], e_v = MLP(r_v)
+            import samg_bb
+            self.sc_gru = nn.GRU(1, samg_bb.D_Z, batch_first=True)
+            self.sc_mlp = nn.Sequential(nn.Linear(samg_bb.D_S + samg_bb.D_Z, 64), nn.ReLU(), nn.Linear(64, samg_bb.D_EMB))
+            self.prof_proj = nn.Linear(samg_bb.D_EMB, model_args.model_dim)   # same slot as computed identities
+            self.sc_feats = None                                             # set per task / deployment by samg_bb
+        if identity == 'eac':     # 2026-12-02 EAC (Chen & Liang, ICLR 2025) mechanism: low-rank node prompt U V added to
+            r_ = 6                # the input flow of each sensor (official rank 6, init U(-0.1, 0.1)); U rows are per sensor
+            self.eac_U = nn.Parameter(torch.empty(self.node_num, r_).uniform_(-0.1, 0.1))
+            self.eac_V = nn.Parameter(torch.empty(r_, self.seq_len).uniform_(-0.1, 0.1))
         if identity == 'profile':
             self.register_buffer('profile', profile.float())
             self.prof_proj = nn.Linear(profile.shape[1], model_args.model_dim)
@@ -200,13 +216,43 @@ class MAGEStream(M.MAGE):
             return S
         return spatial
 
+    def cini_loss(self, rows):
+        """Cini et al. clustering loss (official estimator 'gt'): mean_i || V_i - softmax(S_i / tau + g) C ||_2."""
+        E, logits = self.prompt.spatial_prompt[rows], self.cini_S[rows]
+        g = -torch.log(-torch.log(torch.rand_like(logits).clamp(1e-10, 1 - 1e-7)))
+        M = torch.softmax(logits / self.cini_tau + g, -1)
+        return torch.norm(E - M @ self.cini_C, p=2, dim=-1).mean()
+
+    @torch.no_grad()
+    def cini_init_centroids(self, rows, seed):
+        """End of warm-up (official init_centroids): K-means on the known rows -> C; S = cdist(V, C) for all rows."""
+        from sklearn.cluster import KMeans
+        E = self.prompt.spatial_prompt
+        km = KMeans(n_clusters=self.cini_C.shape[0], random_state=seed, n_init='auto').fit(E[rows].detach().cpu().numpy())
+        self.cini_C.copy_(torch.tensor(km.cluster_centers_, dtype=torch.float32, device=E.device))
+        self.cini_S.copy_(torch.cdist(E, self.cini_C))
+
+    def sc_embed(self):
+        """SC-SAMG node representation e_v = MLP([s_v; mean_w GRU(support window w)]) from self.sc_feats."""
+        f = self.sc_feats
+        N_, W_, L_ = f['win'].shape
+        # cuDNN's RNN has no eval-mode backward (test-time adaptation runs in eval mode): native kernel then, same function
+        with torch.backends.cudnn.flags(enabled=self.training or not torch.is_grad_enabled()):
+            _, h = self.sc_gru(f['win'].reshape(N_ * W_, L_, 1))
+        z = h[-1].view(N_, W_, -1).mean(1) * f['wmask'][:, None]
+        return self.sc_mlp(torch.cat([f['s'], z], -1))
+
     def lam_e(self, i):
         return torch.sigmoid(self.lam_logit[i]) if self.lam_kind == 'sigmoid' else None
 
     def forward(self, x, label=None, bias=(0, 0, 0)):
+        if self.identity == 'eac':
+            x = torch.cat([x[..., :1] + (self.eac_U @ self.eac_V).T[None, :, :, None], x[..., 1:]], -1)
         prompt = self.prompt(x)
         if self.identity == 'profile':
             prompt = prompt + self.prof_proj(self.profile)
+        elif self.identity == 'scsamg':
+            prompt = prompt + self.prof_proj(self.sc_embed())
         if self.hier:
             tod = (x[:, -1, 0, -2] * 288).round().long().clamp(0, 287)
             dow = (x[:, -1, 0, -1] * 7).round().long().clamp(0, 6)
