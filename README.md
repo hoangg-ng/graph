@@ -2,7 +2,7 @@
 
 When a sensor is added to a road network, a traffic forecaster has to predict it with little or no history. Most recent forecasters tell sensors apart with a learned embedding per sensor, and that embedding is untrained for a new sensor. We model every sensor relative to the network mean. The network mean is the shared state of the network at each time step. A sensor's identity is its hourly profile divided by the network mean over the same days. The model is trained on identities estimated from random short windows, so it learns to use the noisy identity that a new sensor with a few days of data actually has.
 
-Setting: PEMS04 (307 sensors, 59 days) and PEMS08 (170 sensors, 62 days), traffic flow every 5 minutes, chronological 6:2:2 split. 20 % of the sensors (random draws 123 / 124 / 125) are excluded from training and used only at test time ("unseen sensors"). Metric: test MAE on the unseen sensors, lower is better. One seed per configuration unless stated. Per-run tables and the full research history: [`experiment_log.md`](experiment_log.md), [`research_design.md`](research_design.md).
+Setting in short: a sensor is added to a network whose forecaster is already trained. The new sensor reports live readings from the moment it is installed, and it may also have 0, 1, 3 or 7 days (or more) of stored past data. We forecast it without retraining the model. Datasets, protocol and baselines are defined in section 3. Per-run tables and the full research history: [`experiment_log.md`](experiment_log.md), [`research_design.md`](research_design.md).
 
 ---
 
@@ -23,14 +23,48 @@ The forecast for sensor *i* at time *t* follows a factor model, *y*_it = *λ*_i 
 | Part | What it does | Estimates |
 |---|---|---|
 | Network mean | each layer adds tanh(*c*_b) · mean over sensors of the hidden states, shared by every sensor | *f*_t |
-| Relative profile | 24 hourly values of log(sensor flow / network mean flow of the known sensors), on the same days and hours | *λ*_i |
-| Window training | every batch, each sensor's identity is recomputed from a random 1–7 day window (whole span with probability 0.3) | trains the model on noisy *λ*_i |
+| Relative profile (identity) | 24 hourly values of log(sensor flow + 1) − log(network-mean flow of the known sensors + 1), averaged over the days of data the sensor has, on the same days and hours | *λ*_i |
+| Window training | every batch, each sensor's identity is recomputed from a random window of its training data: 1–7 days at a random position, the whole span with probability 0.3, or no days at all with probability 0.1 | trains the model on the noisy *λ*_i a new sensor has |
+| Network-mean prior | with no days of data a sensor's identity is the prior "behaves like the network mean" (all 24 log ratios = 0); a k-day identity is shrunk toward it with weight k / (k + *τ*) per hour, *τ* = day-to-day variance / between-sensor variance of the known sensors' identities | *λ*_i when data are scarce |
 
-Dividing by the network mean cancels day effects such as weekends, holidays and weather, because the sensor and the mean see the same day. A 1-day relative profile identifies the right sensor among all sensors 66 % of the time on PEMS04, against 39 % for the raw profile (PEMS08: 54 % vs 34 %). Window training removes the gap between how identity is seen in training (exact, whole span) and at test time (noisy, a few days). Implemented in slim MAGE (`MAGE_MS/streams.py`, arm `lite`) with `--identity hrel --id_window 1`; `--id_os 1` adds occupancy and speed profiles.
+Dividing by the network mean cancels day effects such as weekends, holidays and weather, because the sensor and the mean see the same day. A 1-day relative profile identifies the right sensor among all sensors 66 % of the time on PEMS04, against 39 % for the raw profile (PEMS08: 54 % vs 34 %). Window training removes the gap between how identity is seen in training (exact, whole span) and at test time (noisy, a few days).
+
+**How a new sensor is forecast.** Nothing is fitted at test time: the identity is computed from whatever stored days the sensor has, and the trained model is applied as it is.
+- *0 days*: the identity is the prior. The model forecasts the sensor from its last 12 live readings (1 hour, which every method receives) and the network's current state. Training prepared it for this: in 10 % of the windows a sensor has no days and gets the same prior. No stored history of the sensor is used.
+- *k days*: the identity is the k-day relative profile, shrunk toward the prior; with more days it moves to the sensor's own profile.
+
+Implemented in slim MAGE (`MAGE_MS/streams.py`, arm `lite`): `--identity hrel --id_window 1 --id_p0 0.1 --id_shrink 1`.
 
 ## 3. Main results (12 → 12 steps, seed 0)
 
-Every method runs inside the same backbone (slim MAGE), trained and evaluated identically; only how a new sensor is represented differs. Columns: days of the new sensor's own history; every method also gets its last 12 readings as input. Each k-day result is averaged over the history ending 0–6 days before the end of training. Unseen-sensor MAE, lower is better; bold = best; "–" = SC-SAMG needs a support set and has no 0-day setting. Interim: unseen-sensor draw 1 of 3; the final table is mean ± std over 3 draws.
+### 3.1 Setup
+
+- **Data.** PEMS04 (307 sensors, 59 days) and PEMS08 (170 sensors, 62 days), traffic flow every 5 minutes, chronological 6 : 2 : 2 split into training, validation and test periods.
+- **Task.** From the last 12 readings (1 hour) of every sensor, forecast the next 12 (1 hour).
+- **New (unseen) sensors.** 20 % of the sensors, drawn at random (3 draws: seeds 123, 124, 125). They are removed from training: not in the loss, not in model selection (validation uses known sensors only), and not in the network mean during training.
+- **Stored history k.** The days of the new sensor's own past data a method may use: 0, 1, 3, 7 days, or the whole training span (about 5 weeks). The k days come from the end of the training period. To keep one particular day (e.g. a Sunday) from deciding a column, each k-day result is averaged over 7 positions: the k days end 0, 1, …, 6 days before the end of training. 0 d and full do not depend on the position.
+- **Live readings.** At test time every method receives the last 12 readings of every sensor, new ones included, as forecast input. "0 d" therefore means no stored history, not no data: only the live last hour.
+- **Same backbone.** Every method runs inside slim MAGE with the same training (Adam, lr 0.02, batch 64, up to 300 epochs, early stopping with patience 30 on the known sensors' validation MAE, seed 0); only the representation of a sensor differs.
+- **Methods that fit a new sensor** (Cini et al., EAC). The new sensor's rows start from the mean of the known sensors' rows (at 0 d they stay there). With the model frozen, only these rows are fitted on the k days with Adam. Learning rate (3e-3, 1e-2, 3e-2, or no fitting) and early stopping (checked every 25 steps, patience 4, at most 1000 steps) are chosen on the last 20 % of the k days, so no test data is used.
+- **Metric.** Masked MAE (missing readings skipped) of the 12-step forecast against the measured flow of the new sensors over the test period. RMSE and MAPE: `MAGE_MS/results/samebb/samebb_table.md`.
+
+### 3.2 Baselines
+
+Published methods that represent a new sensor from its own short history, each placed in our backbone. Location-only kriging methods (IGNNK, INCREASE, KITS, Frigate, STSM, ST-FiT) never use the sensor's own history and are not compared.
+
+| Method | Representation of a sensor | New sensor with k days | 0 days |
+|---|---|---|---|
+| PCA embedding (Wang et al., arXiv 2411.11448, 2024) | projection of the sensor's daily 288-step flow curves on 8 principal components (fitted on the known sensors), averaged over its days | PCA projection of its k days | mean of the known sensors' embeddings |
+| SCPT (Prabowo et al., DMKD 2024) | contrastive encoder (NT-Xent on noisy, masked 2-day crops), pre-trained on the known sensors; embedding = mean over the sensor's 2-day windows | encoder applied to its k days (1 day repeated to 2 days) | mean of the known sensors' embeddings |
+| Cini et al., "Taming local effects" (NeurIPS 2023) | learned embedding per sensor with their clustering regulariser (10 learned centroids, weight 0.5 after a 5-epoch warm-up) | new embedding row fitted on the k days (fitting protocol above; regulariser weight 10, centroids fixed) | mean of the known sensors' rows |
+| EAC (ICLR 2025) | low-rank prompt U V (rank 6) added to the input, one row of U per sensor | new row of U fitted on the k days, backbone frozen | mean of the known sensors' rows |
+| SC-SAMG (Sensors 2026) | support-set encoder (summary statistics and a GRU over the sensor's support series → 16-d representation), trained episodically with first-order MAML (support sets of 1 / 3 / 7 days, 30 % of known sensors as pseudo-new sensors, 3 inner SGD steps) | representation from its k days, then 3 adaptation steps on them | not defined: the method needs a support set |
+
+Deviations from the papers are listed in the code (`MAGE_MS/train.py`, `MAGE_MS/samg_bb.py`): SC-SAMG drops its meta-graph learner because our backbone keeps the network mean, computes its inner loss on normalised flow (raw flow diverged), and is capped at 20 epochs; Cini et al. use a 128-d embedding (our backbone's width).
+
+### 3.3 Results
+
+Unseen-sensor MAE, lower is better; bold = best in column; "–" = not defined for the method. Interim: unseen-sensor draw 1 of 3; the final table is mean ± std over the 3 draws.
 
 **PEMS04**
 
