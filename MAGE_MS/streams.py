@@ -163,7 +163,16 @@ class MAGEStream(M.MAGE):
         # of statistics computed from each sensor's training data (no per-sensor parameters; works for unseen sensors);
         # 'none' = no sensor identity at all.
         self.identity = identity
-        self.mean_mask = None                              # unseen-sensor test: average only over training sensors
+        # Network-mean scope (2026-12-03, protocol v2). mean_mask: bool (N,) of the seen (training) sensors.
+        # mean_scope says which nodes enter the mean, set explicitly per phase by the caller (train.py):
+        #   'seen'   : only mean_mask nodes (training and validation: held-out nodes must not influence the seen
+        #              nodes' forecasts, loss or model selection)
+        #   'all'    : every node (test: new sensors are live and part of the network)
+        #   'legacy' : v1 rule, seen nodes in train mode and ALL nodes in eval mode (leaks held-out nodes into
+        #              validation; kept only to reproduce pre-fix runs and old scripts that set mean_mask)
+        # model.train() / model.eval() keep controlling dropout only.
+        self.mean_mask = None
+        self.mean_scope = 'legacy'
         if identity not in ('learned', 'cini'):
             self.prompt.spatial_prompt = nn.Parameter(torch.zeros_like(self.prompt.spatial_prompt), requires_grad=False)
         if identity == 'cini':    # 2026-12-02 Cini et al. (NeurIPS 2023) clustering regulariser on our learned embedding
@@ -203,8 +212,8 @@ class MAGEStream(M.MAGE):
             return None
 
         def spatial(X):                       # X: (b, N, f)
-            if self.mean_mask is not None and self.training:
-                M = X[:, self.mean_mask].mean(1, keepdim=True)
+            if self.mean_nodes() is not None:
+                M = X[:, self.mean_nodes()].mean(1, keepdim=True)
             else:
                 M = X.mean(1, keepdim=True)
             S = torch.tanh(self.c_logit[i]) * M
@@ -215,6 +224,18 @@ class MAGEStream(M.MAGE):
                 S = S + torch.tanh(self.d_logit[i]) * GX
             return S
         return spatial
+
+    def mean_nodes(self):
+        """Bool mask of the nodes averaged by the network-mean term, or None for every node (see mean_scope)."""
+        if self.mean_scope == 'all' or self.mean_mask is None:
+            if self.mean_scope == 'seen' and self.mean_mask is None:
+                raise RuntimeError("mean_scope 'seen' needs mean_mask")
+            return None
+        if self.mean_scope == 'seen':
+            return self.mean_mask
+        if self.mean_scope == 'legacy':
+            return self.mean_mask if self.training else None
+        raise ValueError(self.mean_scope)
 
     def cini_loss(self, rows):
         """Cini et al. clustering loss (official estimator 'gt'): mean_i || V_i - softmax(S_i / tau + g) C ||_2."""
@@ -311,12 +332,13 @@ def fixed_graph(kind, data, train_end, edges, k=10):
     return torch.tensor(A, dtype=torch.float32)
 
 
-def sensor_profile(data, train_end, mask=None, days=0):
+def sensor_profile(data, train_end, mask=None, days=0, std_ref=None):
     """Computed sensor profile (2026-11-08), training span only: what the learned sensor embeddings were found to
     encode. Per sensor: hourly weekday and weekend mean profiles (24 + 24, standardised per sensor), log volume,
     log(AM peak / PM peak), and slope and R^2 on the network-average anomaly (average over `mask` sensors if given).
     days > 0: use only the last `days` days of the training span (a new sensor with little history).
-    Returns an (N, 52) tensor, columns standardised across sensors."""
+    Returns an (N, 52) tensor, columns standardised across sensors (std_ref: bool mask of the sensors whose statistics
+    are used; protocol v2 passes the seen sensors, None = all sensors as in v1)."""
     import numpy as np
     start = max(0, train_end - days * 288) if days else 0
     data = data[start:train_end]; train_end = len(data)
@@ -343,5 +365,6 @@ def sensor_profile(data, train_end, mask=None, days=0):
     pm = np.stack([x[(slot // 12 == h) & (dow < 5)].mean(0) for h in (16, 17)]).max(0)
     lv = np.log(np.clip(vol - vol.min() + 1, 1e-6, None))
     F = np.c_[std(wd), std(we), lv, np.log(np.clip(am - am.min() + 1, 1e-6, None)) - np.log(np.clip(pm - pm.min() + 1, 1e-6, None)), slope, share]
-    F = (F - F.mean(0)) / (F.std(0) + 1e-6)
+    R = F if std_ref is None else F[std_ref]
+    F = (F - R.mean(0)) / (R.std(0) + 1e-6)
     return torch.tensor(np.nan_to_num(F), dtype=torch.float32)

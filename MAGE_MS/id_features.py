@@ -19,12 +19,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def _standardise(E):
-    E = (E - E.mean(0)) / (E.std(0) + 1e-6)
+def _standardise(E, ref=None):
+    """Columns standardised across sensors. ref: bool mask of the sensors whose statistics are used (protocol v2:
+    the seen sensors, so held-out sensors cannot shift the scale); None = every sensor (v1, leaks held-out rows)."""
+    R = E if ref is None else E[ref]
+    E = (E - R.mean(0)) / (R.std(0) + 1e-6)
     return torch.tensor(np.nan_to_num(E), dtype=torch.float32)
 
 
-def pca_embedding(data, train_end, mask=None, k=8):
+def pca_embedding(data, train_end, mask=None, k=8, std_ref=None):
     x = data[:train_end, :, 0]                                   # normalised flow, (T, N)
     slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
     s0 = int(np.argmax(slot == 0))                               # align days to midnight
@@ -35,7 +38,7 @@ def pca_embedding(data, train_end, mask=None, k=8):
     _, _, Vt = np.linalg.svd(X - mu, full_matrices=False)
     P = Vt[:k].T                                                 # (288, k)
     E = ((Z - mu) @ P).mean(0)                                   # (N, k)
-    return _standardise(E)
+    return _standardise(E, std_ref)
 
 
 class SCPTEncoder(nn.Module):
@@ -62,6 +65,83 @@ def _scpt_short(enc, x, un, unseen_days, hist_end=0, L=576):
     else:
         crops = [last[:, j * 288:j * 288 + L] for j in range(unseen_days - 1)]   # 2-day crops, 1-day stride
     return torch.stack([enc(c) for c in crops]).mean(0)
+
+
+def _scpt_window(enc, x, un, lo, hi, L, spd, tile=False):
+    """2026-12-03 (v2): SCPT embedding of sensors `un` from their stored history [lo, hi) (whole days, protocol.
+    history_window). Method-internal use of the window (unchanged from v1): 1 day is repeated to the 2-day input; k >= 2
+    days -> 2-day crops with a 1-day stride; tile=True (full history, and known sensors) -> non-overlapping 2-day
+    windows."""
+    n_days = (hi - lo) // spd
+    seg = x[un, lo:hi]
+    if n_days <= 0:
+        raise ValueError('empty SCPT window')
+    if n_days == 1:
+        crops = [seg.repeat(1, 2)]
+    elif tile:
+        crops = [seg[:, j * L:(j + 1) * L] for j in range((hi - lo) // L)]
+    else:
+        crops = [seg[:, j * spd:j * spd + L] for j in range(n_days - 1)]
+    return torch.stack([enc(c) for c in crops]).mean(0)
+
+
+def scpt_identity_v2(state, data, mask, E, lo, hi, dev='cuda', full=False):
+    """Evaluation (v2): checkpoint identity E (N, F) with the unseen sensors (~mask) re-embedded by the saved encoder
+    from [lo, hi) and standardised with the saved SEEN-sensor statistics. lo == hi (0 days): the default embedding,
+    the mean of the seen sensors' embeddings (no stored data of the unseen sensors is read)."""
+    E = E.clone(); un = torch.from_numpy(np.where(~mask)[0]).to(E.device)
+    if hi <= lo:
+        E[un] = E[torch.from_numpy(np.where(mask)[0]).to(E.device)].mean(0)
+        return E
+    enc = SCPTEncoder().to(dev); enc.load_state_dict(state['enc']); enc.eval()
+    x = torch.tensor(data[:hi, :, 0].T, dtype=torch.float32, device=dev)   # nothing after the window is loaded
+    with torch.no_grad():
+        R = _scpt_window(enc, x, un.to(dev), lo, hi, state['L'], state['spd'], tile=full)
+    mu, sd = [torch.as_tensor(v, dtype=torch.float32).to(E.device) for v in (state['mu'], state['sd'])]
+    E[un] = torch.nan_to_num((R.to(E.device) - mu) / sd)
+    return E
+
+
+def scpt_embedding_v2(data, train_end, mask, full_window, dev='cuda', steps=2000, spd=288, tau=0.1, seed=0):
+    """Protocol v2 SCPT (2026-12-03). Pre-training: NT-Xent on random 2-day crops of the SEEN sensors in the training
+    period [0, train_end). Identity: seen sensors embedded from the common full history `full_window` = [s0, anchor);
+    held-out sensors get the default (0-day) embedding during training, so no held-out data is read before testing.
+    Standardisation statistics come from the seen sensors only. Returns (E (N, 32) tensor, state for the checkpoint)."""
+    L = 2 * spd
+    g = torch.Generator(device='cpu').manual_seed(seed)
+    x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)   # (N, T)
+    N, T = x.shape
+    tr = torch.from_numpy(np.where(mask)[0]).to(dev)
+    enc = SCPTEncoder().to(dev)
+    head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 32)).to(dev)
+    opt = torch.optim.Adam(list(enc.parameters()) + list(head.parameters()), lr=1e-3)
+
+    def view():                                                  # random 2-day crop + noise + 10 % masking
+        st = torch.randint(0, T - L, (len(tr),), generator=g).to(dev)
+        v = x[tr[:, None], st[:, None] + torch.arange(L, device=dev)]
+        v = v + 0.1 * torch.randn_like(v)
+        return v * (torch.rand_like(v) > 0.1)
+
+    for it in range(steps):
+        z1, z2 = F.normalize(head(enc(view())), dim=-1), F.normalize(head(enc(view())), dim=-1)
+        z = torch.cat([z1, z2]); n = len(tr)
+        sim = z @ z.T / tau; sim.fill_diagonal_(-1e9)
+        target = torch.cat([torch.arange(n, 2 * n), torch.arange(n)]).to(dev)
+        loss = F.cross_entropy(sim, target)
+        opt.zero_grad(); loss.backward(); opt.step()
+        if it % 500 == 0 or it == steps - 1:
+            print(f'scpt pretrain step {it} nt-xent {loss.item():.3f}', flush=True)
+    enc.eval()
+    lo, hi = full_window
+    with torch.no_grad():
+        Es = _scpt_window(enc, x, tr, lo, hi, L, spd, tile=True).cpu().numpy()   # seen sensors only
+    mu, sd = Es.mean(0), Es.std(0) + 1e-6
+    E = np.zeros((N, Es.shape[1]), np.float32)
+    E[mask] = (Es - mu) / sd
+    E[~mask] = E[mask].mean(0)                                  # held-out rows: default (0-day) embedding
+    state = dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd),
+                 L=L, spd=spd, version='v2', std_ref='seen', full_window=[int(lo), int(hi)])
+    return torch.tensor(np.nan_to_num(E), dtype=torch.float32), state
 
 
 def scpt_identity(state, data, train_end, mask, E, unseen_days, hist_end=0, dev='cuda'):
@@ -198,11 +278,14 @@ class WindowIdentity:
     Columns standardised with the known sensors' whole-span statistics."""
 
     def __init__(self, raw_path, data, train_end, mask, use_os=False, dev='cuda', p_full=0.3, kmax=7, seed=0, kind='hrel', k=8,
-                 p0=0.0, shrink=False, tau=0.0, prior='net'):
-        r = np.load(raw_path)['data'][:train_end].astype(np.float64)        # (T, N, 3): flow, occupancy, speed
-        slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
-        s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // 288; N = r.shape[1]
-        H = lambda c: np.clip(r[s0:s0 + D * 288, :, c], 0, None).reshape(D, 24, 12, N).mean(2)   # (D, 24, N)
+                 p0=0.0, shrink=False, tau=0.0, prior='net', spd=288):
+        # raw_path: path of the raw npz (key 'data'), or the raw (T, N, F) array itself (protocol v2: prep.py --v2).
+        # Only [0, train_end) is read. spd: steps per day; hourly bins (24 per day when spd is a multiple of 24).
+        r = (np.load(raw_path)['data'] if isinstance(raw_path, str) else raw_path)[:train_end].astype(np.float64)
+        slot = np.rint(data[:train_end, 0, -2] * spd).astype(int) % spd
+        s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // spd; N = r.shape[1]
+        nb = 24 if spd % 24 == 0 else spd
+        H = lambda c: np.clip(r[s0:s0 + D * spd, :, c], 0, None).reshape(D, nb, spd // nb, N).mean(2)   # (D, 24, N)
         rel = lambda X, eps: np.log((X + eps) / (X[:, :, mask].mean(2, keepdims=True) + eps))
         if kind == 'hrel':
             parts = [rel(H(0), 1.0)] + ([rel(H(1), 1e-3), rel(H(2), 1.0)] if use_os else [])
@@ -212,12 +295,12 @@ class WindowIdentity:
             P = np.concatenate(parts, 1).transpose(0, 2, 1)
         else:   # 2026-11-18 PCA embedding (arXiv 2411.11448) per day; kind 'pcarel' = PCA of network-relative day curves
             if kind == 'pca':
-                Z = data[s0:s0 + D * 288, :, 0].astype(np.float64).reshape(D, 288, N)            # normalised flow, as the paper
+                Z = data[s0:s0 + D * spd, :, 0].astype(np.float64).reshape(D, spd, N)            # normalised flow, as the paper
             else:
-                F5 = np.clip(r[s0:s0 + D * 288, :, 0], 0, None).reshape(D, 288, N)
+                F5 = np.clip(r[s0:s0 + D * spd, :, 0], 0, None).reshape(D, spd, N)
                 Z = np.log((F5 + 1) / (F5[:, :, mask].mean(2, keepdims=True) + 1))
             Z = Z.transpose(0, 2, 1)                                         # (D, N, 288)
-            X = Z[:, mask].reshape(-1, 288); mu5 = X.mean(0)
+            X = Z[:, mask].reshape(-1, spd); mu5 = X.mean(0)
             _, _, Vt = np.linalg.svd(X - mu5, full_matrices=False)
             P = (Z - mu5) @ Vt[:k].T                                         # (D, N, k); window mean = projected mean curve
         full = P.mean(0)
@@ -234,7 +317,14 @@ class WindowIdentity:
         self.C = torch.tensor(np.concatenate([np.zeros((1,) + P.shape[1:]), np.cumsum(P, 0)]), dtype=torch.float32, device=dev)
         self.mu_t = torch.tensor(self.mu, dtype=torch.float32, device=dev); self.sd_t = torch.tensor(self.sd, dtype=torch.float32, device=dev)
         self.D, self.N, self.mask, self.p_full, self.kmax, self.dev = D, N, mask, p_full, kmax, dev
+        self.s0, self.spd, self.kind = s0, spd, kind
         self.g = torch.Generator(device='cpu').manual_seed(seed)
+
+    def sample_probs(self):
+        """Actual per-sensor window probabilities of sample() (2026-12-03 review): the full span is drawn first with
+        p_full, then a 0-day window replaces any draw with p0, so P(full) = p_full (1 - p0), P(0 d) = p0,
+        P(1..kmax d) = (1 - p_full)(1 - p0)."""
+        return dict(full=self.p_full * (1 - self.p0), zero=self.p0, short=(1 - self.p_full) * (1 - self.p0), kmax=self.kmax)
 
     def _window(self, s, k):                                                # s, k: (N,) long on dev; k = 0 -> prior
         n = torch.arange(self.N, device=self.dev)
