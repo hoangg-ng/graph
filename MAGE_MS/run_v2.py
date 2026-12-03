@@ -11,7 +11,7 @@ Differences from run_robust.py
 
 Usage
   python run_v2.py make  [--tag v2] [--groups main,ablation] [--datasets PEMS04,PEMS08] [--draws 123,124,125]
-                         [--seeds 0] [--scsamg_epochs 300] [--smoke]
+                         [--seeds 0] [--scsamg_epochs 100] [--smoke]
   python run_v2.py list  [--tag v2]                       (jobs and their state)
   python run_v2.py run   [--tag v2] --gpus 0,1,2,3 --per_gpu 2 [--only NAME,NAME]
 `make` appends missing chains to results/<tag>/jobs.json (existing chains are kept, as in run_robust.py).
@@ -41,7 +41,7 @@ METHODS = {
     'scpt': ('main', ['--identity', 'scpt'], []),
     'cini': ('main', ['--identity', 'cini'], FT),
     'eac': ('main', ['--identity', 'eac'], FT),
-    'scsamg': ('main', ['--identity', 'scsamg'], ['--eval_days', '1,3,7,full']),   # epochs: --scsamg_epochs
+    'scsamg': ('main', ['--identity', 'scsamg'], ['--eval_days', '1,3,7,full']),   # epochs: --scsamg_epochs (100)
     'ours': ('main', OURS, []),
     # controlled ablation (8.2): identity x window training x 0-day training + shrinkage
     'pca_win': ('ablation', ['--identity', 'wpca', '--id_window', '1'], []),
@@ -204,7 +204,7 @@ if __name__ == '__main__':
     p.add_argument('--datasets', default='PEMS04,PEMS08')
     p.add_argument('--draws', default='123,124,125')
     p.add_argument('--seeds', default='0')
-    p.add_argument('--scsamg_epochs', type=int, default=300)
+    p.add_argument('--scsamg_epochs', type=int, default=100)
     p.add_argument('--smoke', action='store_true')
     p.add_argument('--gpus', default='0')
     p.add_argument('--per_gpu', type=int, default=1)

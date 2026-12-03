@@ -19,7 +19,7 @@ to `MAGE_MS/results/v2/` (smoke tests: `results/v2_smoke/`).
 | 3 | SCPT standardisation leakage | `scpt_embedding`: `mu, sd` over all nodes. With `--unseen_days 7`, held-out nodes' 7-day embeddings entered the statistics, so they also affected the 0-day condition. At evaluation, SCPT pre-training (2000 steps) ran again before the checkpoint was loaded. | `scpt_embedding_v2`: pre-training uses seen nodes only. The identity uses the common full window. `mu, sd` come from seen nodes only. Held-out rows hold the default (seen-mean) embedding until test. Encoder and statistics are saved in the checkpoint. Evaluation reuses them (no pre-training). Test embeds held-out nodes from exactly [lo, hi). At 0 days, the default embedding is used and no stored data is read. | `id_features.py`, `train.py` | `TestSCPT` (statistics invariant; 0-day ignores the stored history; reload gives the same embedding; data outside [lo, hi) ignored); end-to-end 0-day test | Fixed in code. Retraining needed. |
 | 4 | Stored-history windows differ across methods | PCA/Hrel used whole days ending at midnight, i.e. the anchor (PEMS04: index 10080 = 2018-02-05 00:00). SCPT/Cini/EAC/SC-SAMG ended at the last training origin + 1 (PEMS04: 10303 = 18:35 the same day; PEMS08: 13 h 45 min later than PCA/Hrel). | One function, `protocol.history_window(k, e)` = [anchor − (e+k)·spd, anchor − e·spd). Anchor = end of the last complete day of the training period. 0 days = empty window. Full = [s0, anchor). Every method reads exactly this window. Each evaluation JSON logs `history_windows` with timestamps. | `protocol.py`, `id_features.py`, `samg_bb.py`, `train.py`, `aggregate_v2.py` | `TestHistoryWindow` (WindowIdentity, SC-SAMG supports and protocol give identical windows; inside the training period; whole days); end-to-end check across 6 methods; `aggregate_v2.py` consistency check (smoke: PASS, 17 methods × 2 datasets) | Fixed. Evaluation-only for the windows, but final runs retrain anyway because of 1, 2, 3 and 7. |
 | 5 | Missing baselines / ablations | No Identity was not in the main table. No PCA + Window or PCA + Window + Prior run. | `run_v2.py` groups `main` and `ablation` (section 5). | `run_v2.py`, `aggregate_v2.py`, `train.py` | Smoke runs of all 17 configurations | Implemented. Results pending. |
-| 6 | SC-SAMG budget / convergence | Capped at 20 epochs. v1 curves: best epoch 16, 20, 16 and 18 (PEMS04 h123/h124, PEMS08 h123/h124). h124 PEMS04 was best at the last epoch and training loss was still falling, so patience 30 could never trigger. In 46 % (PEMS04) and 63 % (PEMS08) of training tasks, the support period overlapped the query windows' time span (smoke count). | `scsamg` runs with the common budget (≤ 300 epochs, patience 30). `scsamg_e20` reruns the v1 budget for comparison. `scsamg_disjoint` (`--sc_disjoint 1`) keeps support and query periods disjoint. The overlap rate is logged (`sc_tasks`). | `run_v2.py`, `samg_bb.py`, `train.py` | v1 curves (section 6); smoke | Partially resolved: convergence can only be judged after the runs. |
+| 6 | SC-SAMG budget / convergence | Capped at 20 epochs. v1 curves: best epoch 16, 20, 16 and 18 (PEMS04 h123/h124, PEMS08 h123/h124). h124 PEMS04 was best at the last epoch and training loss was still falling, so patience 30 could never trigger. In 46 % (PEMS04) and 63 % (PEMS08) of training tasks, the support period overlapped the query windows' time span (smoke count). | `scsamg` runs with ≤ 100 epochs and patience 30 (section 6: about 80 s per epoch; the 300-epoch cap of the other methods would take up to ~7 h per run). `scsamg_e20` reruns the v1 budget for comparison. `scsamg_disjoint` (`--sc_disjoint 1`) keeps support and query periods disjoint. The overlap rate is logged (`sc_tasks`). | `run_v2.py`, `samg_bb.py`, `train.py` | v1 curves (section 6); smoke | Partially resolved: convergence can only be judged after the runs. |
 | 7 | Temporal leakage between splits | Split by forecast origin: 11 shared targets at each boundary (12 → 12). Cini/EAC fitting split 80:20 by origin, so fitting and held-out targets overlapped. | Split by **target** time: train targets in [0, b1), val in [b1, b2), test in [b2, T), with b1 = ⌊0.6T⌋ and b2 = ⌊0.8T⌋. Inputs may reach back into earlier splits. All samples need `max_seq` = 288 inputs, so every input length ≤ 288 sees the same targets. Fitting inside the k-day window: fitting targets in [lo, c), held-out targets in [c, hi), c = lo + ⌊0.8(hi − lo)⌋. | `protocol.py`, `prep.py`, `train.py` | `TestSplit` (disjoint target sets; boundaries; inputs precede targets; v1 overlap reproduced = 11; adaptation split disjoint and inside the window) | Fixed. Retraining needed. |
 | 8 | Robustness / reproducibility | `run_robust.py` ran jobs as threads of one process (shared RNG and cuDNN state). Results were skipped based on the existence of a JSON file, which could be half-written. No split record. Checkpoints were not checked at evaluation. `np.std` used ddof 0. | `run_v2.py` runs one process per step. Outputs are written atomically and the result JSON is written last. Claims are taken over when their process is gone, and failures are logged. Every result and checkpoint stores split (node IDs and sha256), normalisation statistics, git commit, protocol and data hash. `--eval_ckpt` raises an error on mismatch (`--allow_ckpt_mismatch 1` only warns). `aggregate_v2.py` averages history ends within a draw, uses ddof 1, reports paired t intervals, and checks consistency. `--deterministic 1` is available. `--seed` gives extra training seeds. | `protocol.py`, `run_v2.py`, `aggregate_v2.py`, `train.py` | `TestHoldout`, `test_reproducible`, `test_ckpt_mismatch`, smoke aggregation | Implemented. |
 | 12.1 | Metric edge case | `masked_metrics` divided 0 by 0 when no target was valid. | Returns NaN explicitly. | `train.py` | `TestMetrics` | Fixed. Values are unchanged otherwise. |
@@ -104,7 +104,7 @@ Defaults: Adam 0.02, wd 1e-4, batch 64, ≤ 300 epochs, patience 30. Evaluation:
 | scpt | main | `--identity scpt` | |
 | cini | main | `--identity cini` | `--eval_finetune 1000 --ft_lrs 0.003,0.01,0.03` |
 | eac | main | `--identity eac` | same as Cini |
-| scsamg | main | `--identity scsamg --epochs 300` | `--eval_days 1,3,7,full` |
+| scsamg | main | `--identity scsamg --epochs 100` | `--eval_days 1,3,7,full` |
 | ours | main | `--identity hrel --id_window 1 --id_p0 0.1 --id_shrink 1` | |
 | pca_win | ablation | `--identity wpca --id_window 1` | |
 | pca_win_prior | ablation | `--identity wpca --id_window 1 --id_p0 0.1 --id_shrink 1` | |
@@ -115,7 +115,7 @@ Defaults: Adam 0.02, wd 1e-4, batch 64, ≤ 300 epochs, patience 30. Evaluation:
 | ours_nomean | ablation | Ours + `--no_mean 1` | |
 | ours_prior_known | ablation | Ours + `--id_prior known` | |
 | scsamg_e20 | scsamg_budget | `--identity scsamg --epochs 20` (v1 budget) | |
-| scsamg_disjoint | scsamg_budget | `--identity scsamg --sc_disjoint 1 --epochs 300` | |
+| scsamg_disjoint | scsamg_budget | `--identity scsamg --sc_disjoint 1 --epochs 100` | |
 
 "Ours without identity" is `none`. All non-SC-SAMG training runs add `--log_val_legacy 1`. This logs, every epoch, the
 validation MAE that the leaky v1 rule would have produced and the epoch it would have selected. It is diagnostic only
@@ -126,7 +126,8 @@ E ours − pca_win_prior · F ours − ours_noshrink · G ours − ours_no0day �
 main baseline.
 
 **Comparison basis.** The main table compares accuracy of models trained to convergence under the same selection rule
-(≤ 300 epochs, patience 30 on seen-node validation MAE). Training cost (seconds per epoch, epochs, GPU memory) is
+(≤ 300 epochs, patience 30 on seen-node validation MAE), except SC-SAMG, which is capped at 100 epochs (section 6).
+Training cost (seconds per epoch, epochs, GPU memory) is
 reported separately in each training JSON. `scsamg_e20` shows the effect of the earlier, smaller budget. It is not
 an equal-compute comparison.
 
@@ -136,8 +137,15 @@ an equal-compute comparison.
   PEMS04 h123 best 21.21 @ 16/20; h124 best 22.05 @ 20/20; PEMS08 h123 16.17 @ 16/20; h124 16.01 @ 18/20.
   Training loss was still decreasing. With a 20-epoch cap, patience 30 cannot stop training, so convergence was not
   established.
-* v1 time per epoch: 180–314 s, about 30× the other methods. The v2 run with a 300-epoch cap can take many hours per
-  run. If the budget must be limited, report the result as "limited budget" and say so.
+* Time per epoch, v2, one job alone on an RTX 3090 (measured 2026-12-03): PEMS04 80 s, PEMS08 74 s, about 35-45×
+  Ours (1.8-2.3 s). v1's 180-314 s were measured with thread workers sharing a GPU.
+* **Budget: ≤ 100 epochs, patience 30** (about 2.2 h per run if it runs to the cap; 300 epochs would be ~6-7 h per run,
+  ~75 GPU-h for the 12 capped runs). Why 100: the learning-rate schedule (halving at epochs 1, 30, 50, 70, 90) has
+  passed all milestones up to 90, so lr is 1/64 of its start (3e-4) by epoch 90. With patience 30, a run that has
+  stopped improving by epoch 70 stops early. This is still a smaller budget than the other methods' 300 epochs. Each
+  run records `best_epoch` and `stopped_by`. If a run stops at `max_epochs` with its best epoch in the last ~10
+  epochs, it has not converged: report it as a limited-budget result, or rerun it with `--epochs 300` (this is not
+  automatic).
 * This is a port: SC-SAMG's support encoder and FO-MAML run inside slim MAGE, without its meta-graph learner (see the
   docstring of `samg_bb.py`, deviations 1–7). It is **not** the performance of the original SC-SAMG model.
 * Support and query: the paper builds each task from independent support and query sets. Here a task's support period
