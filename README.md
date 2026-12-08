@@ -44,7 +44,8 @@ Implemented in slim MAGE (`MAGE_MS/streams.py`, arm `lite`): `--identity hrel --
 - **New (unseen) sensors.** 20 % of the sensors, drawn at random (3 draws: seeds 123, 124, 125). They are removed from training: not in the loss, not in model selection (validation uses known sensors only), and not in the network mean during training.
 - **Stored history k.** The days of the new sensor's own past data a method may use: 0, 1, 3, 7 days, or the whole training span (about 5 weeks). The k days come from the end of the training period. To keep one particular day (e.g. a Sunday) from deciding a column, each k-day result is averaged over 7 positions: the k days end 0, 1, …, 6 days before the end of training. 0 d and full do not depend on the position.
 - **Live readings.** At test time every method receives the last 12 readings of every sensor, new ones included, as forecast input. "0 d" therefore means no stored history, not no data: only the live last hour.
-- **Same backbone.** Every method runs inside slim MAGE with the same training (Adam, lr 0.02, batch 64, up to 300 epochs, early stopping with patience 30 on the known sensors' validation MAE, seed 0); only the representation of a sensor differs.
+- **Two backbones, same for every method.** (a) **Full MAGE**: the published model with all its parts (16 graph experts with hub size 32, top-4 router, model width 128, 3 blocks, original initialisation; 2.68 M weights on PEMS04). (b) **Slim MAGE**: the same model with the graph experts replaced by one network-mean term per block (0.69 M weights; section 1 explains why). Within a backbone every method has the same training (Adam, lr 0.02, weight decay 1e-4, batch 64, up to 300 epochs, early stopping with patience 30 on the known sensors' validation MAE, seed 0); only the identity a sensor gets at the input differs. Each method trains one model per draw; a new sensor is then added to that trained model without retraining.
+- **Unseen sensors in full MAGE.** They are excluded from every state shared across sensors (expert hubs, router load balancing) in training, validation and test. Each expert also holds one row per sensor; a new sensor's rows were never trained and are set to the mean of the known sensors' rows at test, for every method.
 - **Methods that fit a new sensor** (Cini et al., EAC). The new sensor's rows start from the mean of the known sensors' rows (at 0 d they stay there). With the model frozen, only these rows are fitted on the k days with Adam. Learning rate (3e-3, 1e-2, 3e-2, or no fitting) and early stopping (checked every 25 steps, patience 4, at most 1000 steps) are chosen on the last 20 % of the k days, so no test data is used.
 - **Metric.** Masked MAE (missing readings skipped) of the 12-step forecast against the measured flow of the new sensors over the test period. RMSE and MAPE: `MAGE_MS/results/samebb/samebb_table.md`.
 
@@ -60,11 +61,37 @@ Published methods that represent a new sensor from its own short history, each p
 | EAC (ICLR 2025) | low-rank prompt U V (rank 6) added to the input, one row of U per sensor | new row of U fitted on the k days, backbone frozen | mean of the known sensors' rows |
 | SC-SAMG (Sensors 2026) | support-set encoder (summary statistics and a GRU over the sensor's support series → 16-d representation), trained episodically with first-order MAML (support sets of 1 / 3 / 7 days, 30 % of known sensors as pseudo-new sensors, 3 inner SGD steps) | representation from its k days, then 3 adaptation steps on them | not defined: the method needs a support set |
 
-Deviations from the papers are listed in the code (`MAGE_MS/train.py`, `MAGE_MS/samg_bb.py`): SC-SAMG drops its meta-graph learner because our backbone keeps the network mean, computes its inner loss on normalised flow (raw flow diverged), and is capped at 20 epochs; Cini et al. use a 128-d embedding (our backbone's width).
+Deviations from the papers are listed in the code (`MAGE_MS/train.py`, `MAGE_MS/samg_bb.py`): SC-SAMG drops its meta-graph learner (the backbone's own spatial module is kept), computes its inner loss on normalised flow (raw flow diverged), and is capped at 20 epochs; Cini et al. use a 128-d embedding (our backbone's width).
 
 ### 3.3 Results
 
-Unseen-sensor MAE, lower is better. Each cell: mean ± std over the 3 draws of unseen sensors; each k-day result is first averaged over the 7 history end days. Bold = best mean; "–" = not defined for the method. RMSE and MAPE: `MAGE_MS/results/samebb/samebb_table.md`.
+Unseen-sensor MAE, lower is better. Each cell: mean ± std over the 3 draws of unseen sensors; each k-day result is first averaged over the 7 history end days. Bold = best mean; "–" = not defined for the method. RMSE and MAPE: `MAGE_MS/results/samebb/samebb_table_mage.md` (full) and `samebb_table.md` (slim).
+
+#### Full MAGE (main)
+
+**PEMS04**
+
+| Method | Venue | 0 d | 1 d | 3 d | 7 d | Full |
+|---|---|---|---|---|---|---|
+| PCA embedding | arXiv 2024 | 36.26 ± 2.88 | 24.76 ± 1.84 | 22.29 ± 1.60 | 20.16 ± 1.59 | 19.55 ± 1.41 |
+| SCPT | DMKD 2024 | 42.58 ± 3.51 | 27.71 ± 2.10 | 25.94 ± 1.69 | 24.91 ± 1.66 | 20.59 ± 1.46 |
+| Cini et al. | NeurIPS 2023 | 44.69 ± 1.59 | 22.18 ± 2.06 | 19.92 ± 1.74 | **18.86** ± 1.68 | **18.81** ± 1.66 |
+| EAC | ICLR 2025 | 35.70 ± 1.17 | 21.60 ± 1.55 | 19.96 ± 1.40 | 19.38 ± 1.37 | 19.24 ± 1.42 |
+| SC-SAMG | Sensors 2026 | – | 20.57 ± 1.27 | 20.18 ± 1.24 | 20.01 ± 1.21 | 20.04 ± 1.19 |
+| **Ours** | | **21.21** ± 1.20 | **19.81** ± 1.24 | **19.23** ± 1.17 | 18.95 ± 1.16 | 18.87 ± 1.14 |
+
+**PEMS08**
+
+| Method | Venue | 0 d | 1 d | 3 d | 7 d | Full |
+|---|---|---|---|---|---|---|
+| PCA embedding | arXiv 2024 | 22.45 ± 0.89 | 20.18 ± 0.85 | 18.35 ± 0.69 | 16.12 ± 0.76 | 15.88 ± 0.79 |
+| SCPT | DMKD 2024 | 26.86 ± 0.63 | 22.74 ± 2.26 | 21.15 ± 1.69 | 20.97 ± 1.74 | 16.96 ± 0.50 |
+| Cini et al. | NeurIPS 2023 | 27.46 ± 1.46 | 16.52 ± 0.42 | 15.77 ± 0.37 | 15.44 ± 0.36 | **15.05** ± 0.45 |
+| EAC | ICLR 2025 | 26.53 ± 0.95 | 16.22 ± 0.27 | 15.52 ± 0.37 | 15.32 ± 0.36 | 15.08 ± 0.52 |
+| SC-SAMG | Sensors 2026 | – | 16.63 ± 0.63 | 16.51 ± 0.62 | 16.43 ± 0.62 | 16.45 ± 0.65 |
+| **Ours** | | **16.56** ± 0.53 | **15.60** ± 0.45 | **15.37** ± 0.45 | **15.22** ± 0.44 | 15.19 ± 0.50 |
+
+#### Slim MAGE
 
 **PEMS04**
 
@@ -87,6 +114,8 @@ Unseen-sensor MAE, lower is better. Each cell: mean ± std over the 3 draws of u
 | EAC | ICLR 2025 | 25.57 ± 0.91 | 16.30 ± 0.34 | 15.65 ± 0.39 | 15.37 ± 0.39 | 15.13 ± 0.55 |
 | SC-SAMG | Sensors 2026 | – | 16.86 ± 0.75 | 16.78 ± 0.74 | 16.74 ± 0.75 | 16.75 ± 0.77 |
 | **Ours** | | **16.57** ± 0.51 | **15.62** ± 0.41 | **15.41** ± 0.41 | **15.26** ± 0.41 | 15.23 ± 0.46 |
+
+Ours gives the same accuracy in both backbones (e.g. PEMS04 full history 18.87 vs 18.90): it uses only the network-mean state that MAGE's experts collapse to. The slim-MAGE runs were made before the validation fix of 2026-12-07: unseen sensors were excluded from training, but their validation-period readings entered the network mean used for model selection (same for every method; the full-MAGE runs exclude them everywhere, checked by replacing their data with noise, which leaves training and validation identical).
 
 ## 4. Ablation (12 → 12 steps, seed 0)
 
@@ -217,7 +246,7 @@ In this backbone computed identity also memorises the training sensors: plain PC
 
 ## 7. Limitations and next steps
 
-One training seed (3 draws of unseen sensors). Two datasets for the unseen-sensor study; PEMS03 and PEMS07 exist only for the full-history profile. With 7 days or more, the methods that fit each new sensor (Cini et al., EAC) match or slightly beat ours. Next: ablation rows for window training and raw vs relative profile; unseen ratio 10 / 30 / 50 %; PEMS03/07.
+One training seed (3 draws of unseen sensors). Two datasets for the unseen-sensor study; PEMS03 and PEMS07 exist only for the full-history profile. With 7 days or more, the methods that fit each new sensor (Cini et al., EAC) tie with ours, and slightly beat it at full history on PEMS08. Slim MAGE should be retrained with the validation fix (section 3.3). Next: ablation rows for window training and raw vs relative profile; unseen ratio 10 / 30 / 50 %; PEMS03/07.
 
 ## Code
 
@@ -246,4 +275,4 @@ B="--dataset PEMS04 --seq_len 12 --arm lite --seed 0 --tf32 1 --data_dir data_w2
    --out results/robust/PEMS04_ours_h123_eval.json
 ```
 
-Fitting methods (Cini et al., EAC) add `--eval_finetune 1000 --ft_lrs 0.003,0.01,0.03` to the evaluation; SC-SAMG trains with `--epochs 20` and evaluates with `--eval_days 1,3,7,full`. Everything: `python run_robust.py make` then `python run_robust.py run <gpu> <workers>` per GPU; `python make_samebb_table.py` builds the table (`results/samebb/samebb_table.md`, mean ± std over draws 123 / 124 / 125).
+Fitting methods (Cini et al., EAC) add `--eval_finetune 1000 --ft_lrs 0.003,0.01,0.03` to the evaluation; SC-SAMG trains with `--epochs 20` and evaluates with `--eval_days 1,3,7,full`. Everything: `python run_robust.py make` then `python run_robust.py runp <gpu> <workers>` per GPU (one process per job); `python make_samebb_table.py` builds the table (`results/samebb/samebb_table.md`, mean ± std over draws 123 / 124 / 125). Full MAGE: the same commands with `RB=mage` in the environment (adds `--arm mage --mask_unseen_all 1`; results in `results/robust_mage/`, table `results/samebb/samebb_table_mage.md`).

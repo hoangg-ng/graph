@@ -41,9 +41,10 @@ CINI_K = 10        # Cini et al. App. A: K = 10 centroids
 class GraphOps:
     """Routed positive / negative graph operators of one MAGE block, applied in factorised form."""
 
-    def __init__(self, attn, route, lam_e=None):
+    def __init__(self, attn, route, lam_e=None, known=None):
         E1 = torch.softmax(attn.E1, dim=-1)                  # (2, e, n, dG)
-        self.E2 = torch.softmax(attn.E2, dim=-1)             # (2, e, dG, n)
+        E2 = attn.E2 if known is None else attn.E2.masked_fill(~known, float('-inf'))   # 2026-12-07: hubs read known sensors only
+        self.E2 = torch.softmax(E2, dim=-1)                  # (2, e, dG, n)
         b, n, e = route.shape
         # A[s]: (b, n, e*dG), the node -> (expert, hub) weights including the route
         self.A = [(route.unsqueeze(-1) * E1[s].permute(1, 0, 2).unsqueeze(0)).reshape(b, n, -1) for s in (0, 1)]
@@ -70,7 +71,7 @@ class GraphOps:
         return Z
 
 
-def stream_block(bk, Hs, bias, mode, gamma=None, lam_e=None, c=None):
+def stream_block(bk, Hs, bias, mode, gamma=None, lam_e=None, c=None, known=None):
     """One MAGE block (Pre_Norm_Transformer `bk`) applied to every scale stream."""
     if mode == 'lite':   # no graph experts, router or lambda: U = H + c(LN H), c = mean term (+ structure)
         out = []
@@ -81,7 +82,7 @@ def stream_block(bk, Hs, bias, mode, gamma=None, lam_e=None, c=None):
         return out, torch.zeros(Hs[0].shape[0], Hs[0].shape[1], 1, dtype=torch.long, device=Hs[0].device)
     attn = bk.attn
     route, topk = attn.selector(bk.attn_norm(Hs[0]), bias)
-    ops = GraphOps(attn, route, lam_e)
+    ops = GraphOps(attn, route, lam_e, known)
     out = []
     for m, H in enumerate(Hs):
         X = bk.attn_norm(H)
@@ -164,6 +165,9 @@ class MAGEStream(M.MAGE):
         # 'none' = no sensor identity at all.
         self.identity = identity
         self.mean_mask = None                              # unseen-sensor test: average only over training sensors
+        self.mask_all = False                              # 2026-12-07: True = unseen sensors excluded from every shared
+                                                           # spatial state (mean, expert hubs, routing counts) in training,
+                                                           # validation and test, not only in training
         if identity not in ('learned', 'cini'):
             self.prompt.spatial_prompt = nn.Parameter(torch.zeros_like(self.prompt.spatial_prompt), requires_grad=False)
         if identity == 'cini':    # 2026-12-02 Cini et al. (NeurIPS 2023) clustering regulariser on our learned embedding
@@ -203,7 +207,7 @@ class MAGEStream(M.MAGE):
             return None
 
         def spatial(X):                       # X: (b, N, f)
-            if self.mean_mask is not None and self.training:
+            if self.mean_mask is not None and (self.training or self.mask_all):
                 M = X[:, self.mean_mask].mean(1, keepdim=True)
             else:
                 M = X.mean(1, keepdim=True)
@@ -260,17 +264,29 @@ class MAGEStream(M.MAGE):
         else:
             ap = lambda m, v: m(v)
         hs = [ap(enc, _pool(x, s)) + prompt for s, enc in zip(self.scales, self.encoders)]
-        zs, topk1 = stream_block(self.backbone1, hs, bias[0], self.mode, self.gamma, self.lam_e(0), self.c(0))
-        xs, topk2 = stream_block(self.backbone2, zs, bias[1], self.mode, self.gamma, self.lam_e(1), self.c(1))
+        kn = self.mean_mask if (self.mask_all and self.mean_mask is not None) else None
+        zs, topk1 = stream_block(self.backbone1, hs, bias[0], self.mode, self.gamma, self.lam_e(0), self.c(0), kn)
+        xs, topk2 = stream_block(self.backbone2, zs, bias[1], self.mode, self.gamma, self.lam_e(1), self.c(1), kn)
         xs, topk3 = stream_block(self.backbone3, [h - x for h, x in zip(hs, xs)], bias[2], self.mode, self.gamma,
-                                 self.lam_e(2), self.c(2))
+                                 self.lam_e(2), self.c(2), kn)
         y = sum(ap(D, x) + ap(D2, z) for D, D2, x, z in zip(self.decoders, self.decoders2, xs, zs))
         b = y.shape[0]
         out = y.reshape(b, self.node_num, self.horizon, -1).transpose(1, 2)
         if self.training:
             K = self.args.recur_num
+            if kn is not None:                 # load-balancing counts from the known sensors only
+                topk1, topk2, topk3 = (t[:, kn] for t in (topk1, topk2, topk3))
             return out, torch.stack([torch.bincount(t.flatten(), minlength=K) for t in (topk1, topk2, topk3)])
         return out
+
+    def fill_unseen_experts(self, unseen):
+        """2026-12-07, full MAGE at test: a new sensor's hub->sensor rows of E1 (never trained) := mean of the known rows."""
+        if self.mode == 'lite':
+            return
+        known = torch.ones(self.node_num, dtype=torch.bool, device=unseen.device); known[unseen] = False
+        with torch.no_grad():
+            for bk in (self.backbone1, self.backbone2, self.backbone3):
+                bk.attn.E1[:, :, unseen] = bk.attn.E1[:, :, known].mean(2, keepdim=True)
 
     def encoder_params(self):
         return models.n_params(self.encoders)

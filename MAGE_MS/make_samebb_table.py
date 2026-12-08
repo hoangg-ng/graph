@@ -33,12 +33,14 @@ def scpt(ds):
 
 
 DRAWS = [123, 124, 125]
+BB = os.environ.get('RB', 'slim')       # 2026-12-07: RB=mage -> the full-MAGE runs (results/robust_mage)
+RDIR = 'results/robust' if BB == 'slim' else f'results/robust_{BB}'
 
 
 def robust(m):
     """mean and std over the 3 unseen-sensor draws of each draw's end-day-averaged [MAE, RMSE, MAPE] (None if incomplete)."""
     def get(ds):
-        per = [load(f'results/robust/{ds}_{m}_h{h}_eval.json') for h in DRAWS]
+        per = [load(f"{'results/robust' if m == 'linreg' else RDIR}/{ds}_{m}_h{h}_eval.json") for h in DRAWS]   # linreg: no backbone
         if any(p is None for p in per):
             return None
         res = {}
@@ -97,5 +99,5 @@ for ds in DS:
         if m == 0:
             mae += t_ + ['']
 os.makedirs(os.path.join(R, 'results/samebb'), exist_ok=True)
-open(os.path.join(R, 'results/samebb/samebb_table.md'), 'w').write('\n'.join(out) + '\n')
+open(os.path.join(R, 'results/samebb/samebb_table' + ('' if BB == 'slim' else f'_{BB}') + '.md'), 'w').write('\n'.join(out) + '\n')
 print('\n'.join(mae))

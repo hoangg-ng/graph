@@ -12,8 +12,13 @@ Usage: python run_robust.py make            (write jobs.json: methods ready now)
 import json, os, sys, threading, time, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__)); os.chdir(HERE)
-JOBS, CLAIM = 'results/robust/jobs.json', 'logs/robust/claim'
-B = ['--seq_len', '12', '--arm', 'lite', '--seed', '0', '--tf32', '1', '--data_dir', 'data_w288', '--holdout', '0.2']
+# 2026-12-07: RB=mage -> the same comparison in full MAGE (graph experts, router; original init), with unseen sensors
+# masked from every shared spatial state in training, validation and test (--mask_unseen_all 1)
+BB = os.environ.get('RB', 'slim')
+RD, LD = ('results/robust', 'logs/robust') if BB == 'slim' else (f'results/robust_{BB}', f'logs/robust_{BB}')
+JOBS, CLAIM = f'{RD}/jobs.json', f'{LD}/claim'
+B = ['--seq_len', '12', '--arm', 'lite' if BB == 'slim' else BB, '--seed', '0', '--tf32', '1', '--data_dir', 'data_w288',
+     '--holdout', '0.2'] + ([] if BB == 'slim' else ['--mask_unseen_all', '1'])
 ENDS = ['--hist_ends', '0,1,2,3,4,5,6']
 FT = ['--eval_finetune', '1000', '--ft_lrs', '0.003,0.01,0.03']
 METHODS = {   # name: (identity args, extra eval args, existing draw-123 checkpoint or None)
@@ -35,18 +40,20 @@ def chains(methods):
             for m in methods:
                 idarg, evarg, ck0 = METHODS[m]
                 base = ['--dataset', ds] + B + idarg + ['--hold_seed', str(h)]
-                tr = f'results/robust/{ds}_{m}_h{h}.json'
-                ck = ck0.format(ds=ds) if (h == 123 and ck0) else f'results/robust/ckpt/{ds}_{m}_h{h}.pt'
+                if BB != 'slim':
+                    ck0 = None                            # everything trained afresh in the other backbone
+                tr = f'{RD}/{ds}_{m}_h{h}.json'
+                ck = ck0.format(ds=ds) if (h == 123 and ck0) else f'{RD}/ckpt/{ds}_{m}_h{h}.pt'
                 steps = [] if (h == 123 and ck0) else [dict(out=tr, argv=base + ['--out', tr])]
-                ev = f'results/robust/{ds}_{m}_h{h}_eval.json'
+                ev = f'{RD}/{ds}_{m}_h{h}_eval.json'
                 steps.append(dict(out=ev, argv=base + ['--eval_ckpt', ck, '--out', ev] + ENDS + evarg))
                 out.append(dict(name=f'{ds}_{m}_h{h}', steps=steps))
-    out.sort(key=lambda c: len(c['steps']))       # eval-only chains first (cheap), then train + eval
+    out.sort(key=lambda c: (len(c['steps']), DRAWS.index(int(c['name'].split('_h')[-1]))))   # eval-only first; draw 123 first
     return out
 
 
 if sys.argv[1] == 'make':
-    os.makedirs('results/robust', exist_ok=True)
+    os.makedirs(RD, exist_ok=True)
     old = json.load(open(JOBS)) if os.path.exists(JOBS) else dict(chains=[])
     names = {c['name'] for c in old['chains']}
     new = [c for c in chains(sys.argv[2].split(',') if len(sys.argv) > 2 else list(METHODS)) if c['name'] not in names]
@@ -109,7 +116,7 @@ def worker(i):
                 continue
             kind = 'eval' if '--eval_ckpt' in s['argv'] else 'train'
             say('start', c['name'], kind)
-            with open(f"logs/robust/{c['name']}_{kind}.log", 'w') as f:
+            with open(f"{LD}/{c['name']}_{kind}.log", 'w') as f:
                 if PROC:
                     subprocess.run([sys.executable, 'train.py'] + s['argv'], stdout=f, stderr=subprocess.STDOUT)
                 else:

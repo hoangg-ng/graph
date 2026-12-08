@@ -82,7 +82,8 @@ def scpt_identity(state, data, train_end, mask, E, unseen_days, hist_end=0, dev=
     return E
 
 
-def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0, unseen_days=0, return_state=False):
+def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0, unseen_days=0, return_state=False,
+                   std_known=False):
     g = torch.Generator(device='cpu').manual_seed(seed)
     x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)   # (N, T)
     N, T = x.shape
@@ -114,6 +115,11 @@ def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, ta
             un = torch.from_numpy(np.where(~mask)[0]).to(dev)
             E[un] = _scpt_short(enc, x, un, unseen_days, 0, L)
         E = E.cpu().numpy()
+    if std_known and mask is not None:         # 2026-12-07: standardise with the known sensors only (no unseen data)
+        mu, sd = E[mask].mean(0), E[mask].std(0) + 1e-6
+        Es = torch.tensor(np.nan_to_num((E - mu) / sd), dtype=torch.float32)
+        return (Es, dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L)) \
+            if return_state else Es
     if return_state:                           # 2026-12-02: keep the encoder + standardisation for re-embedding at test
         mu, sd = E.mean(0), E.std(0) + 1e-6
         return _standardise(E), dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L)

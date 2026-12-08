@@ -98,6 +98,11 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                    help='unseen-sensor test: fraction of sensors excluded from training (loss and network average)')
     p.add_argument('--log_graph', type=int, default=0, help='step 8 only: print graph entropy after every epoch')
     p.add_argument('--tf32', type=int, default=0, help='1: TF32 matmuls (Ampere+; faster, ~1e-3 relative precision)')
+    p.add_argument('--mask_unseen_all', type=int, default=0, help='2026-12-07 leak fix: unseen sensors excluded from the '
+                   'network mean / expert hubs / routing counts in validation and test too (not only training); SCPT '
+                   'standardised on known sensors; full MAGE: new sensors\' expert rows = mean of the known rows')
+    p.add_argument('--leak_test', type=int, default=0, help='2026-12-07 check: replace the unseen sensors\' readings before '
+                   'the test period by noise; a leak-free run gives the same known-sensor losses as without it')
     p.add_argument('--hold_seed', type=int, default=123, help='2026-12-02: random draw of the held-out (unseen) sensors')
     p.add_argument('--hist_ends', default='0', help='2026-12-02 eval: comma list e; the k-day history ends e days before the '
                    'end of training (each e evaluated; results per e and averaged)')
@@ -136,12 +141,19 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     if a.holdout > 0:
         rng = np.random.default_rng(a.hold_seed)
         hold = np.zeros(N, bool); hold[rng.choice(N, int(round(a.holdout * N)), replace=False)] = True
+        if a.leak_test:
+            te0 = int(idx['test'][0]) - (a.seq_len - 1)            # test inputs untouched
+            hc_ = torch.from_numpy(np.where(hold)[0]).to(dev)
+            nz = torch.randn(te0, len(hc_), generator=torch.Generator().manual_seed(999)).to(dev)
+            data[:te0, hc_, 0] = nz; flow[:te0, hc_] = nz * std + mean
+            print(f'leak_test: unseen readings before t={te0} replaced by noise', flush=True)
     prof = streams.sensor_profile(z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, days=a.profile_days) if a.identity == 'profile' else None
     scpt_state = None
     if a.identity == 'scpt':                   # 2026-12-02: keep the SCPT encoder so test histories can be re-embedded
         import id_features
         prof, scpt_state = id_features.scpt_embedding(z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, dev=dev,
-                                                      seed=a.seed, unseen_days=a.unseen_days, return_state=True)
+                                                      seed=a.seed, unseen_days=a.unseen_days, return_state=True,
+                                                      std_known=bool(a.mask_unseen_all))
     elif a.identity in ('pca', 'scpt', 'hraw', 'hrel'):  # baselines / 2026-11-18 raw vs network-relative from published inductive methods, same slot as the profile
         import id_features
         prof = id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, dev=dev, seed=a.seed,
@@ -172,6 +184,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     train_cols = slice(None)
     if hold is not None:
         model.mean_mask = torch.from_numpy(~hold).to(dev)
+        model.mask_all = bool(a.mask_unseen_all)
         train_cols = torch.from_numpy(np.where(~hold)[0]).to(dev)
     n_total = models.n_params(model)
     print(f'{a.dataset} {a.arm or a.encoder} T={a.seq_len} seed={a.seed} params={n_total} enc={n_enc}', flush=True)
@@ -221,6 +234,8 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
         ck = torch.load(a.eval_ckpt, map_location=dev)
         model.load_state_dict(ck['state']); bias = ck['bias']
         hc = torch.from_numpy(np.where(hold)[0]).to(dev)
+        if a.mask_unseen_all and hasattr(model, 'fill_unseen_experts'):
+            model.fill_unseen_experts(hc)      # full MAGE: untrained expert rows of new sensors -> mean of known rows
         kmask = torch.from_numpy(~hold).to(dev)
         ends = [int(v) for v in a.hist_ends.split(',')]
         prof0 = model.profile.clone() if hasattr(model, 'profile') and model.profile is not None else None
@@ -366,7 +381,8 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                        hold_seed=a.hold_seed, **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
         return
     best, best_state, wait, ep_times, log = float('inf'), None, 0, [], []
-    torch.cuda.reset_peak_memory_stats(dev)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(dev)
     for ep in range(a.epochs):
         model.train(); t0 = time.time(); losses = []
         if cini_rows is not None:              # official epoch hooks: tau x0.97 every epoch; K-means centroids after warm-up
@@ -397,7 +413,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
             if a.lb:
                 bias -= 1e-3 * torch.sign(counts.float() - counts.float().mean(-1, keepdim=True))
             losses.append(loss.item())
-        torch.cuda.synchronize(dev); ep_times.append(time.time() - t0)
+        (torch.cuda.synchronize(dev) if dev.type == "cuda" else None); ep_times.append(time.time() - t0)
         sched.step()
         Pv, Yv = predict('val')
         vmae = masked_metrics(Pv[..., train_cols], Yv[..., train_cols])[0].item()   # held-out sensors never used for selection
@@ -445,7 +461,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     res = dict(vars(a), params=n_total, enc_params=n_enc, epochs_run=len(log), best_val_mae=best,
                test_mae=avg[0], test_rmse=avg[1], test_mape=avg[2], per_horizon=per_h,
                train_s_per_epoch=float(np.mean(ep_times)),
-               peak_mem_mb=torch.cuda.max_memory_allocated(dev) / 2**20, log=log,
+               peak_mem_mb=torch.cuda.max_memory_allocated(dev) / 2**20 if dev.type == "cuda" else 0.0, log=log,
                graph_entropy=streams.graph_entropy(model) if a.arm else None,
                switched_at=getattr(model, 'switched', None), unseen=unseen)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
