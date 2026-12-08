@@ -52,14 +52,21 @@ SUP_BS_TRAIN, SUP_BS_TEST, GRU_WIN = 64, 256, 32
 TARGET_FRAC, KS = 0.3, (1, 3, 7)
 
 
+MASK_ZERO = True   # 2026-12-09: set by train.py (--mask_zero 0: a 0 target is a real value, KnowAir PM2.5)
+
+
 def _mae(pred, y):
-    m = (y != 0).float()
+    m = (y != 0).float() if MASK_ZERO else torch.ones_like(y)
     return ((pred - y).abs() * m).sum() / m.sum().clamp_min(1)
 
 
 class SupportTasks:
-    def __init__(self, data, flow, t_end, hold, seq_len, horizon, mean, std, seed, dev):
+    def __init__(self, data, flow, t_end, hold, seq_len, horizon, mean, std, seed, dev, spd=288):
         self.data, self.flow, self.t_end = data, flow, int(t_end)
+        self.spd = int(spd)                                      # 2026-12-09: steps per day (PeMS 288)
+        # 2026-12-09: support lengths whose K days hold at least one support window (seq_len inputs + horizon targets).
+        # PeMS (288) and CCAQ (24): all of (1, 3, 7), unchanged. KnowAir (8 steps a day): 1 day cannot hold one -> (3, 7).
+        self.ks = tuple(K for K in KS if K * self.spd >= seq_len + horizon)
         self.N, self.C = data.shape[1], data.shape[2]
         self.mean, self.std, self.dev = mean, std, dev
         self.hold = torch.zeros(self.N, dtype=torch.bool, device=dev) if hold is None else torch.as_tensor(hold, device=dev)
@@ -78,8 +85,9 @@ class SupportTasks:
         mu = (x * o).sum(0) / cnt
         sd = (((x - mu) ** 2) * o).sum(0).div(cnt).sqrt()
         miss = 1 - o.mean(0)
-        hrs = T // 12                                            # Theil-Sen slope on hourly means (<= 96 points)
-        xh = (x[:hrs * 12] * o[:hrs * 12]).view(hrs, 12, N).sum(1); oh = o[:hrs * 12].view(hrs, 12, N).sum(1)
+        sph = max(1, self.spd // 24)                             # steps per hour (PeMS 12); KnowAir: per 3-h step
+        hrs = T // sph                                           # Theil-Sen slope on hourly means (<= 96 points)
+        xh = (x[:hrs * sph] * o[:hrs * sph]).view(hrs, sph, N).sum(1); oh = o[:hrs * sph].view(hrs, sph, N).sum(1)
         sel = torch.linspace(0, hrs - 1, min(hrs, 96), device=x.device).long()
         yv = torch.where(oh[sel] > 0, xh[sel] / oh[sel].clamp_min(1), torch.full_like(xh[sel], float('nan')))
         tt = sel.float() / max(hrs - 1, 1)
@@ -136,9 +144,9 @@ class SupportTasks:
         B, total = x.shape[0], 0.0
         has = ~self.hold
         for xc, yc in zip(x.chunk(META_BATCH, 0), y.chunk(META_BATCH, 0)):
-            K = KS[int(torch.randint(0, len(KS), (1,), device=self.dev, generator=self.gen))]
-            lo = int(torch.randint(0, self.t_end - K * 288 + 1, (1,), device=self.dev, generator=self.gen))
-            hi = lo + K * 288
+            K = self.ks[int(torch.randint(0, len(self.ks), (1,), device=self.dev, generator=self.gen))]
+            lo = int(torch.randint(0, self.t_end - K * self.spd + 1, (1,), device=self.dev, generator=self.gen))
+            hi = lo + K * self.spd
             perm = self.known[torch.randperm(len(self.known), device=self.dev, generator=self.gen)]
             tgt = perm[:max(1, int(TARGET_FRAC * len(self.known)))]
             model.sc_feats = self.feats(lo, hi, has, GRU_WIN, True)
@@ -159,10 +167,10 @@ class SupportTasks:
         Parameters are adapted in place and restored on exit."""
         hi = self.t_end
         if k == 'val':
-            lo, has, tgt = hi - 7 * 288, ~self.hold, self.known
+            lo, has, tgt = hi - 7 * self.spd, ~self.hold, self.known
         else:
-            hi = self.t_end - (0 if k == 'full' else int(end)) * 288
-            lo = 0 if k == 'full' else hi - int(k) * 288
+            hi = self.t_end - (0 if k == 'full' else int(end)) * self.spd
+            lo = 0 if k == 'full' else hi - int(k) * self.spd
             has, tgt = torch.ones(self.N, dtype=torch.bool, device=self.dev), self.unseen
         params = [p for p in model.parameters() if p.requires_grad]
         theta = [p.detach().clone() for p in params]

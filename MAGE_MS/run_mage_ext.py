@@ -53,7 +53,20 @@ R = robust_defs()
 B, ENDS, METHODS, DRAWS = R['B'], R['ENDS'], R['METHODS'], R['DRAWS']
 # GPU memory need (MiB, as nvidia-smi reports it) per step: PEMS07 measured 6.0 GB (smoke), the others scaled from it and from
 # Hoang's PEMS04 runs (peak allocated 1.5 GB, SC-SAMG 6.5 GB) by the number of sensors, with ~10 % margin
-NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000}
+NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000,
+        ('KnowAir', False): 3000, ('KnowAir', True): 10500, ('CCAQ', False): 3000, ('CCAQ', True): 10500}
+# 2026-12-09 air quality (prep_air.py, v1 format): only dataset-dependent arguments differ from run_robust.py's B.
+# Steps per day come from his.npz (KnowAir 8, CCAQ 24). KnowAir: PM2.5 = 0 is a real value (not masked) and the PCA
+# embedding keeps 4 components of its 8-point day curve (CCAQ, PeMS: 8).
+DATA_DIR = {'KnowAir': 'data_air', 'CCAQ': 'data_air'}
+DS_EXTRA = {'KnowAir': ['--mask_zero', '0', '--id_pca_k', '4']}
+
+
+def ds_base(ds):
+    b = list(B)
+    if ds in DATA_DIR:
+        b[b.index('--data_dir') + 1] = DATA_DIR[ds]
+    return b + DS_EXTRA.get(ds, [])
 
 
 def need_mb(ds, method):
@@ -79,7 +92,7 @@ def make_chains(a):
         for ds in a.datasets.split(','):
             for m in METHODS:
                 idarg, evarg, _ = METHODS[m]
-                base = ['--dataset', ds] + B + idarg + ['--hold_seed', str(h)]
+                base = ['--dataset', ds] + ds_base(ds) + idarg + ['--hold_seed', str(h)]
                 smoke = ['--epochs', '1'] if a.smoke else []
                 tr, ck, ev = (f'results/{a.tag}/{ds}_{m}_h{h}.json', f'results/{a.tag}/ckpt/{ds}_{m}_h{h}.pt',
                               f'results/{a.tag}/{ds}_{m}_h{h}_eval.json')

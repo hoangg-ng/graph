@@ -28,3 +28,6 @@ __pycache__/
 /MAGE_MS/results/robust_mage_ext_smoke/
 /MAGE_MS/data_w288
 /MAGE_MS/raw
+/MAGE_MS/data_air/
+/MAGE_MS/results/robust_mage_air_smoke/
+/MAGE_MS/results/regress_spd/

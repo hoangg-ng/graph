@@ -18,6 +18,32 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# 2026-12-09 (Jiwon): steps per day of the dataset. Every day / hour constant below was 288 / 24 x 12 (PeMS, 5 min);
+# KnowAir (3 h) and CCAQ (1 h) need their own. train.py calls set_spd(); with the default 288 every result is unchanged.
+SPD = 288
+
+
+def set_spd(spd):
+    global SPD
+    SPD = int(spd)
+
+
+def _bins():
+    """Within-day bins of the hourly profiles: 24 hourly bins of SPD / 24 steps (PeMS: 24 x 12); a dataset coarser than
+    hourly (KnowAir, 8 steps a day) uses one bin per step."""
+    nb = min(24, SPD)
+    assert SPD % nb == 0, SPD
+    return nb, SPD // nb
+
+
+def _scpt_kernels(spd):
+    """SCPT encoder layers, PeMS (288): c1 kernel 13 (about one hour), c2 kernel = stride = 12 (one hour), c3 kernel =
+    stride = 24 (one day of hours). Same structure for another sampling interval: c2 = steps per hour (at least 1), c3 =
+    the rest of one day, c1 = one hour + 1 (odd, at least 3)."""
+    sph = max(1, spd // 24)
+    k1 = sph + 1 if (sph + 1) % 2 else sph + 2
+    return max(k1, 3), sph, spd // sph
+
 
 def _standardise(E):
     E = (E - E.mean(0)) / (E.std(0) + 1e-6)
@@ -26,12 +52,12 @@ def _standardise(E):
 
 def pca_embedding(data, train_end, mask=None, k=8):
     x = data[:train_end, :, 0]                                   # normalised flow, (T, N)
-    slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
+    slot = np.rint(data[:train_end, 0, -2] * SPD).astype(int) % SPD
     s0 = int(np.argmax(slot == 0))                               # align days to midnight
-    D = (train_end - s0) // 288
-    Z = x[s0:s0 + D * 288].reshape(D, 288, -1).transpose(0, 2, 1)   # (D, N, 288)
+    D = (train_end - s0) // SPD
+    Z = x[s0:s0 + D * SPD].reshape(D, SPD, -1).transpose(0, 2, 1)   # (D, N, SPD)
     fit = Z if mask is None else Z[:, mask]
-    X = fit.reshape(-1, 288); mu = X.mean(0)
+    X = fit.reshape(-1, SPD); mu = X.mean(0)
     _, _, Vt = np.linalg.svd(X - mu, full_matrices=False)
     P = Vt[:k].T                                                 # (288, k)
     E = ((Z - mu) @ P).mean(0)                                   # (N, k)
@@ -39,11 +65,12 @@ def pca_embedding(data, train_end, mask=None, k=8):
 
 
 class SCPTEncoder(nn.Module):
-    def __init__(self, h=32, out=32):
+    def __init__(self, h=32, out=32, spd=None):
         super().__init__()
-        self.c1 = nn.Conv1d(1, h, 13, padding=6)
-        self.c2 = nn.Conv1d(h, h, 12, stride=12)
-        self.c3 = nn.Conv1d(h, h, 24, stride=24)
+        k1, k2, k3 = _scpt_kernels(SPD if spd is None else spd)   # PeMS: 13, 12, 24
+        self.c1 = nn.Conv1d(1, h, k1, padding=k1 // 2)
+        self.c2 = nn.Conv1d(h, h, k2, stride=k2)
+        self.c3 = nn.Conv1d(h, h, k3, stride=k3)
         self.fc = nn.Linear(3 * h, out)
 
     def forward(self, x):                                        # (B, L) -> (B, out)
@@ -53,14 +80,15 @@ class SCPTEncoder(nn.Module):
         return self.fc(torch.cat([h.mean(-1), h.std(-1), h.amax(-1)], -1))
 
 
-def _scpt_short(enc, x, un, unseen_days, hist_end=0, L=576):
+def _scpt_short(enc, x, un, unseen_days, hist_end=0, L=None):
     """SCPT embedding of sensors `un` from the k days ending `hist_end` days before the end of x (2026-12-02)."""
-    hi = x.shape[1] - hist_end * 288
-    last = x[un, hi - unseen_days * 288:hi]                      # (n, k * 288)
+    L = 2 * SPD if L is None else L
+    hi = x.shape[1] - hist_end * SPD
+    last = x[un, hi - unseen_days * SPD:hi]                      # (n, k * SPD)
     if unseen_days == 1:
         crops = [last.repeat(1, 2)]                              # one day, repeated to the 2-day input length
     else:
-        crops = [last[:, j * 288:j * 288 + L] for j in range(unseen_days - 1)]   # 2-day crops, 1-day stride
+        crops = [last[:, j * SPD:j * SPD + L] for j in range(unseen_days - 1)]   # 2-day crops, 1-day stride
     return torch.stack([enc(c) for c in crops]).mean(0)
 
 
@@ -68,7 +96,7 @@ def scpt_identity(state, data, train_end, mask, E, unseen_days, hist_end=0, dev=
     """Evaluation (2026-12-02): identity E (N, F, from the checkpoint) with the unseen sensors (~mask) re-embedded by the
     saved SCPT encoder from their k days ending hist_end days before the end of training (k = 0: whole span), using the
     training-time standardisation, so known rows are unchanged."""
-    enc = SCPTEncoder().to(dev); enc.load_state_dict(state['enc']); enc.eval(); L = state['L']
+    enc = SCPTEncoder(spd=state.get('spd', 288)).to(dev); enc.load_state_dict(state['enc']); enc.eval(); L = state['L']
     x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)
     un = torch.from_numpy(np.where(~mask)[0]).to(dev); T = x.shape[1]
     with torch.no_grad():
@@ -82,8 +110,9 @@ def scpt_identity(state, data, train_end, mask, E, unseen_days, hist_end=0, dev=
     return E
 
 
-def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, tau=0.1, seed=0, unseen_days=0, return_state=False,
+def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=None, tau=0.1, seed=0, unseen_days=0, return_state=False,
                    std_known=False):
+    L = 2 * SPD if L is None else L                              # two days (PeMS 576)
     g = torch.Generator(device='cpu').manual_seed(seed)
     x = torch.tensor(data[:train_end, :, 0].T, dtype=torch.float32, device=dev)   # (N, T)
     N, T = x.shape
@@ -118,11 +147,11 @@ def scpt_embedding(data, train_end, mask=None, dev='cuda', steps=2000, L=576, ta
     if std_known and mask is not None:         # 2026-12-07: standardise with the known sensors only (no unseen data)
         mu, sd = E[mask].mean(0), E[mask].std(0) + 1e-6
         Es = torch.tensor(np.nan_to_num((E - mu) / sd), dtype=torch.float32)
-        return (Es, dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L)) \
+        return (Es, dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L, spd=SPD)) \
             if return_state else Es
     if return_state:                           # 2026-12-02: keep the encoder + standardisation for re-embedding at test
         mu, sd = E.mean(0), E.std(0) + 1e-6
-        return _standardise(E), dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L)
+        return _standardise(E), dict(enc={k_: v.cpu() for k_, v in enc.state_dict().items()}, mu=torch.tensor(mu), sd=torch.tensor(sd), L=L, spd=SPD)
     return _standardise(E)
 
 
@@ -134,9 +163,9 @@ def hourly_identity(data, train_end, mask, kind='raw', unseen_days=0, scale=(0.0
     known sensors' statistics only."""
     mu, sd = scale
     x = data[:train_end, :, 0] * sd + mu                         # raw flow
-    slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
-    s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // 288
-    X = np.clip(x[s0:s0 + D * 288], 0, None).reshape(D, 24, 12, -1).mean(2)   # (days, hours, N)
+    slot = np.rint(data[:train_end, 0, -2] * SPD).astype(int) % SPD
+    s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // SPD
+    X = np.clip(x[s0:s0 + D * SPD], 0, None).reshape(D, *_bins(), -1).mean(2)   # (days, hours, N)
     m = X[:, :, mask].mean(2, keepdims=True)                     # network mean of known sensors, same days / hours
     A = np.log(X + 1) if kind == 'raw' else np.log((X + 1) / (m + 1))
     E = A.mean(0).T                                              # (N, 24), whole span
@@ -167,17 +196,17 @@ def day_features(kind, data, train_end, mask, flow_mean, flow_std, k=8, legacy_s
     Returns dict(day=(D, N, F) float tensor, mu, sd (F,)) with identity(days) = (day[days].mean(0) - mu) / sd.
     mu / sd come from the training sensors' full-span identities (legacy_stats: all sensors, as pca_embedding did,
     to reproduce the features stored in the 2026-11-09/15 checkpoints)."""
-    slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
-    s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // 288
-    x = data[s0:s0 + D * 288, :, 0]                                   # normalised flow
+    slot = np.rint(data[:train_end, 0, -2] * SPD).astype(int) % SPD
+    s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // SPD
+    x = data[s0:s0 + D * SPD, :, 0]                                   # normalised flow
     if kind == 'pca':
-        Z = x.reshape(D, 288, -1).transpose(0, 2, 1)                  # (D, N, 288)
-        X = Z[:, mask].reshape(-1, 288); mu0 = X.mean(0)
+        Z = x.reshape(D, SPD, -1).transpose(0, 2, 1)                  # (D, N, SPD)
+        X = Z[:, mask].reshape(-1, SPD); mu0 = X.mean(0)
         _, _, Vt = np.linalg.svd(X - mu0, full_matrices=False)
         day = (Z - mu0) @ Vt[:k].T                                    # (D, N, k)
     elif kind == 'rel':
         raw = np.clip(x * flow_std + flow_mean, 0, None)
-        H = raw.reshape(D, 24, 12, -1).mean(2)                        # (D, 24, N) hourly flow
+        H = raw.reshape(D, *_bins(), -1).mean(2)                      # (D, 24, N) hourly flow
         m = H[:, :, mask].mean(2, keepdims=True)
         day = np.log((H + 1) / (m + 1)).transpose(0, 2, 1)            # (D, N, 24)
     else:
@@ -206,9 +235,9 @@ class WindowIdentity:
     def __init__(self, raw_path, data, train_end, mask, use_os=False, dev='cuda', p_full=0.3, kmax=7, seed=0, kind='hrel', k=8,
                  p0=0.0, shrink=False, tau=0.0, prior='net'):
         r = np.load(raw_path)['data'][:train_end].astype(np.float64)        # (T, N, 3): flow, occupancy, speed
-        slot = np.rint(data[:train_end, 0, -2] * 288).astype(int) % 288
-        s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // 288; N = r.shape[1]
-        H = lambda c: np.clip(r[s0:s0 + D * 288, :, c], 0, None).reshape(D, 24, 12, N).mean(2)   # (D, 24, N)
+        slot = np.rint(data[:train_end, 0, -2] * SPD).astype(int) % SPD
+        s0 = int(np.argmax(slot == 0)); D = (train_end - s0) // SPD; N = r.shape[1]
+        H = lambda c: np.clip(r[s0:s0 + D * SPD, :, c], 0, None).reshape(D, *_bins(), N).mean(2)   # (D, 24, N)
         rel = lambda X, eps: np.log((X + eps) / (X[:, :, mask].mean(2, keepdims=True) + eps))
         if kind == 'hrel':
             parts = [rel(H(0), 1.0)] + ([rel(H(1), 1e-3), rel(H(2), 1.0)] if use_os else [])
@@ -218,12 +247,12 @@ class WindowIdentity:
             P = np.concatenate(parts, 1).transpose(0, 2, 1)
         else:   # 2026-11-18 PCA embedding (arXiv 2411.11448) per day; kind 'pcarel' = PCA of network-relative day curves
             if kind == 'pca':
-                Z = data[s0:s0 + D * 288, :, 0].astype(np.float64).reshape(D, 288, N)            # normalised flow, as the paper
+                Z = data[s0:s0 + D * SPD, :, 0].astype(np.float64).reshape(D, SPD, N)            # normalised flow, as the paper
             else:
-                F5 = np.clip(r[s0:s0 + D * 288, :, 0], 0, None).reshape(D, 288, N)
+                F5 = np.clip(r[s0:s0 + D * SPD, :, 0], 0, None).reshape(D, SPD, N)
                 Z = np.log((F5 + 1) / (F5[:, :, mask].mean(2, keepdims=True) + 1))
-            Z = Z.transpose(0, 2, 1)                                         # (D, N, 288)
-            X = Z[:, mask].reshape(-1, 288); mu5 = X.mean(0)
+            Z = Z.transpose(0, 2, 1)                                         # (D, N, SPD)
+            X = Z[:, mask].reshape(-1, SPD); mu5 = X.mean(0)
             _, _, Vt = np.linalg.svd(X - mu5, full_matrices=False)
             P = (Z - mu5) @ Vt[:k].T                                         # (D, N, k); window mean = projected mean curve
         full = P.mean(0)

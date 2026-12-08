@@ -23,7 +23,13 @@ import streams
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 
+MASK_ZERO = True   # 2026-12-09: PeMS: a 0 target is a missing reading (masked). --mask_zero 0 (KnowAir PM2.5): 0 is a value
+
+
 def masked_metrics(pred, y):
+    if not MASK_ZERO:                          # every target counts; MAPE over the non-zero targets only (undefined at 0)
+        e = (pred - y).abs(); nz = y != 0
+        return e.mean(), ((pred - y) ** 2).mean().sqrt(), (e[nz] / y[nz].abs()).mean() * 100
     m = (y != 0).float()
     m = m / m.mean()
     err = (pred - y).abs() * m
@@ -103,6 +109,12 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                    'standardised on known sensors; full MAGE: new sensors\' expert rows = mean of the known rows')
     p.add_argument('--leak_test', type=int, default=0, help='2026-12-07 check: replace the unseen sensors\' readings before '
                    'the test period by noise; a leak-free run gives the same known-sensor losses as without it')
+    p.add_argument('--spd', type=int, default=0, help='2026-12-09: steps per day (0 = from the data: his.npz "spd", '
+                   'else 288 = PeMS 5 min; KnowAir 8, CCAQ 24)')
+    p.add_argument('--id_pca_k', type=int, default=8, help='2026-12-09: PCA embedding components (8 = paper / PeMS; KnowAir '
+                   '4: its day curve has only 8 points)')
+    p.add_argument('--mask_zero', type=int, default=1, help='2026-12-09: 1 = a 0 target is missing (PeMS); 0 = 0 is a '
+                   'real value (KnowAir PM2.5)')
     p.add_argument('--hold_seed', type=int, default=123, help='2026-12-02: random draw of the held-out (unseen) sensors')
     p.add_argument('--hist_ends', default='0', help='2026-12-02 eval: comma list e; the k-day history ends e days before the '
                    'end of training (each e evaluated; results per e and averaged)')
@@ -115,6 +127,14 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     torch.backends.cuda.matmul.allow_tf32 = bool(a.tf32); torch.backends.cudnn.allow_tf32 = bool(a.tf32)
     dev = torch.device(a.device)
     z = np.load(f'{ROOT}/{a.data_dir}/{a.dataset}/his.npz')
+    spd = a.spd or (int(z['spd']) if 'spd' in z.files else 288)   # 2026-12-09: steps per day (PeMS 288)
+    a.spd = spd
+    global MASK_ZERO
+    MASK_ZERO = bool(a.mask_zero)
+    import id_features
+    id_features.set_spd(spd)
+    import samg_bb
+    samg_bb.MASK_ZERO = MASK_ZERO
     data = torch.from_numpy(z['data']).to(dev)              # (T, N, C) normalised values + tod + dow
     mean, std = float(z['mean']), float(z['std'])
     flow = data[..., 0] * std + mean                         # raw flow for labels
@@ -157,7 +177,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     elif a.identity in ('pca', 'scpt', 'hraw', 'hrel'):  # baselines / 2026-11-18 raw vs network-relative from published inductive methods, same slot as the profile
         import id_features
         prof = id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, None if hold is None else ~hold, dev=dev, seed=a.seed,
-                                 unseen_days=a.unseen_days, scale=(mean, std))
+                                 unseen_days=a.unseen_days, scale=(mean, std), k=a.id_pca_k)
     win = None
     if (a.identity == 'hrel' and (a.id_window or a.id_os)) or a.identity in ('wpca', 'wpcarel', 'whraw'):   # 2026-11-18 cold start (wpca*: PCA, short-window aware)
         import id_features
@@ -165,7 +185,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                                          np.ones(N, bool) if hold is None else ~hold, use_os=bool(a.id_os), dev=dev, seed=a.seed,
                                          kind={'wpca': 'pca', 'wpcarel': 'pcarel', 'whraw': 'hraw'}.get(a.identity, 'hrel'),
                                          p0=a.id_p0, shrink=bool(a.id_shrink), kmax=a.id_kmax, p_full=a.id_pfull,
-                                         tau=a.id_tau, prior=a.id_prior)
+                                         tau=a.id_tau, prior=a.id_prior, k=a.id_pca_k)
         eval_prof = win.eval_identity(a.unseen_days)
         prof = eval_prof.clone()
     if a.arm:
@@ -202,7 +222,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     sct = None
     if a.identity == 'scsamg':                 # 2026-12-02 SC-SAMG port: support-set tasks, FO-MAML (samg_bb.py)
         import samg_bb
-        sct = samg_bb.SupportTasks(data, flow, int(idx['train'][-1]) + 1, hold, a.seq_len, a.horizon, mean, std, a.seed, dev)
+        sct = samg_bb.SupportTasks(data, flow, int(idx['train'][-1]) + 1, hold, a.seq_len, a.horizon, mean, std, a.seed, dev, spd=spd)
     cini_rows = None
     if a.identity == 'cini':                   # 2026-12-02 Cini et al. (NeurIPS 2023): regulariser on the known sensors' rows
         # Same as others/unseen/cini.py (K = 10, lambda 0.5 after 5 warm-up epochs, K-means centroids + S = cdist(V, C) at
@@ -246,14 +266,20 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                 return None
             if a.identity in ('hraw', 'hrel'):
                 return id_features.build(a.identity, z['data'], int(idx['train'][-1]) + 1, ~hold, dev=dev, seed=a.seed,
-                                         unseen_days=k, scale=(mean, std), hist_end=e).to(dev)
+                                         unseen_days=k, scale=(mean, std), hist_end=e, k=a.id_pca_k).to(dev)
             if a.identity == 'scpt' and ck.get('scpt'):
                 return id_features.scpt_identity(ck['scpt'], z['data'], int(idx['train'][-1]) + 1, ~hold, prof0, k, e, dev=dev)
             return None if k else prof0.clone()   # pca / scpt (old checkpoints) / profile: whole span only
         out, out_all = {}, {}                  # unseen MAE; unseen [MAE, RMSE, MAPE]
         if a.identity == 'scsamg':             # adapt on each k-day support ending e days early (no 0-day case in SC-SAMG)
             ends_out = {}
+            skipped = {}
             for e, d in [(e, d) for e in ends for d in a.eval_days.split(',') if d != '0' and not (e and d == 'full')]:
+                if d != "full" and int(d) * spd < a.seq_len + a.horizon:
+                    # 2026-12-09: k days hold no support window (KnowAir 1 day = 8 steps < 12 + 12): no result for the cell
+                    skipped[f'{d}@{e}'] = f'{int(d) * spd} steps < seq_len + horizon'
+                    print(f'scsamg days {d} end {e}: skipped, {int(d) * spd} steps', flush=True)
+                    continue
                 P, Y = predict('test', sc_k=d, sc_end=e)
                 mm = [v_.item() for v_ in masked_metrics(P[..., hc], Y[..., hc])]
                 if e == ends[0]:
@@ -262,7 +288,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                     ends_out.setdefault(e, {})[d] = mm
                 print(f'scsamg days {d} end {e}: unseen MAE {mm[0]:.3f}', flush=True)
             json.dump(dict(ckpt=a.eval_ckpt, identity=a.identity, dataset=a.dataset, unseen_mae=out, unseen_all=out_all,
-                           hold_seed=a.hold_seed, **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
+                           hold_seed=a.hold_seed, skipped=skipped, **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
             return
         if a.identity in ('learned', 'eac', 'cini') and a.eval_finetune:   # baseline: fit the new sensors' rows on their k days
             rows_p = model.prompt.spatial_prompt if a.identity in ('learned', 'cini') else model.eac_U
@@ -289,9 +315,15 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                     for r_ in rows:
                         r_[hc] = r_[kmask].mean(0)
                 if d != '0':
-                    hi = t_end - e * 288                   # 2026-12-02: k days ending e days before the end of training
-                    lo = 0 if d == 'full' else hi - int(d) * 288
+                    hi = t_end - e * spd                   # 2026-12-02: k days ending e days before the end of training
+                    lo = 0 if d == 'full' else hi - int(d) * spd
                     ixs = idx['train'][(idx['train'] - (a.seq_len - 1) >= lo) & (idx['train'] + a.horizon < hi)]
+                    if len(ixs) == 0:              # 2026-12-09: window shorter than seq_len + horizon (KnowAir 1 day =
+                        # 8 steps < 12 + 12): nothing to fit on; no result is reported for this cell (history not extended)
+                        ft_log[d if e == ends[0] else f'{d}@{e}'] = dict(skipped=f'no fitting window in [{lo}, {hi}): '
+                                                                          f'{hi - lo} steps < seq_len + horizon')
+                        print(f'finetune days {d} end {e}: skipped, {hi - lo} steps < {a.seq_len + a.horizon}', flush=True)
+                        continue
                     ntr = max(1, int(0.8 * len(ixs))); tr_ix, va_ix = ixs[:ntr], ixs[ntr:] if len(ixs) > ntr else ixs[-1:]
                     for p_ in model.parameters():
                         p_.requires_grad_(False)
