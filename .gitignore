@@ -4,12 +4,16 @@
 !/README.md
 !/research_design.md
 !/experiment_log.md
+!/PROTOCOL_V2.md
 !/MAGE_MS/
 
 # environment, data and large binaries (rebuild with setup_env.sh / prep.py)
 /MAGE_MS/.venv/
 /MAGE_MS/data/
 /MAGE_MS/data_w288/
+/MAGE_MS/data_v2/
+/MAGE_MS/results/v2/smoke/
+/MAGE_MS/results/v2/**/ckpt/
 /MAGE_MS/raw/
 /MAGE_MS/paper/
 /MAGE_MS/logs/
@@ -28,3 +32,5 @@ __pycache__/
 /MAGE_MS/results/robust_mage_ext_smoke/
 /MAGE_MS/data_w288
 /MAGE_MS/raw
+/MAGE_MS/results/v2_smoke/
+/MAGE_MS/results/v2/jobs.json

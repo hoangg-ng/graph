@@ -39,6 +39,17 @@ Deviations (backbone or protocol), all deliberate:
      the normalised loss. With the raw-unit loss (our outer loss) the inner SGD steps (gradient norms ~1e2-1e3) blew
      the model up within ~10 outer steps. The outer (query) loss stays the backbone's raw-unit masked MAE.
   7. --hist_ends e (test): the k-day support ends e days before the end of training, as for the other identities.
+
+Protocol v2 (2026-12-03, PROTOCOL_V2.md):
+  * network-mean scope set explicitly: training tasks and the validation deployment average only the seen sensors
+    (v1 ran the validation deployment in eval mode, so the held-out sensors' live inputs entered the mean); the test
+    deployment averages every sensor;
+  * test supports use protocol.history_window (day-aligned, the same [start, end) as every other method); the
+    validation support is the 7 complete days before the history anchor (known sensors only);
+  * t_end = end of the training period b1 (targets of training samples lie before b1);
+  * disjoint=True (--sc_disjoint 1): a training task's support period may not overlap the time span (inputs and
+    targets) of its query windows (rejection sampling, 50 tries; failures are counted). Default False keeps the v1
+    episode construction; the overlap rate of the default is reported in the run JSON (sc_overlap).
 """
 from contextlib import contextmanager
 
@@ -58,7 +69,8 @@ def _mae(pred, y):
 
 
 class SupportTasks:
-    def __init__(self, data, flow, t_end, hold, seq_len, horizon, mean, std, seed, dev):
+    def __init__(self, data, flow, t_end, hold, seq_len, horizon, mean, std, seed, dev, grid=None, disjoint=False):
+        # grid (v2): (s0, D, steps_per_day) of the day grid for protocol.history_window; None = v1 windows
         self.data, self.flow, self.t_end = data, flow, int(t_end)
         self.N, self.C = data.shape[1], data.shape[2]
         self.mean, self.std, self.dev = mean, std, dev
@@ -66,8 +78,11 @@ class SupportTasks:
         self.known = torch.where(~self.hold)[0]
         self.unseen = torch.where(self.hold)[0]
         self.xo = torch.arange(-(seq_len - 1), 1, device=dev); self.yo = torch.arange(1, horizon + 1, device=dev)
-        self.L = seq_len
+        self.L, self.H = seq_len, horizon
         self.gen = torch.Generator(device=dev).manual_seed(int(seed))
+        self.grid, self.disjoint = grid, disjoint
+        self.n_tasks = self.n_overlap = self.n_reject_fail = 0
+        self.windows = {}                                       # (k, end) -> [lo, hi) used at test (logged)
 
     # ---------------- support features (data only; scsamg.py Model.feats without the correlation matrix) ----------
     def feats(self, lo, hi, has, n_win, rand):
@@ -129,16 +144,36 @@ class SupportTasks:
                     if gi is not None:
                         p.sub_(ALPHA * gi)
 
-    def meta_step(self, model, x, y, bias, train_cols, loss_fn):
-        """One outer batch: META_BATCH tasks, FO-MAML. Accumulates .grad on the shared init; returns the query loss."""
+    def _support_period(self, K, ix_chunk):
+        """Random K-day support period [lo, hi) in the training period; with disjoint, away from the query windows."""
+        spd = self.grid[2] if self.grid else 288
+        q_lo = q_hi = None
+        if ix_chunk is not None:
+            q_lo, q_hi = int(ix_chunk.min()) - self.L + 1, int(ix_chunk.max()) + self.H + 1
+        for _ in range(50 if self.disjoint else 1):
+            lo = int(torch.randint(0, self.t_end - K * spd + 1, (1,), device=self.dev, generator=self.gen))
+            hi = lo + K * spd
+            ov = q_lo is not None and bool(((ix_chunk - self.L + 1 < hi) & (ix_chunk + self.H + 1 > lo)).any())
+            if not (self.disjoint and ov):
+                break
+        else:
+            self.n_reject_fail += 1
+        self.n_tasks += 1; self.n_overlap += int(ov)
+        return lo, hi
+
+    def meta_step(self, model, x, y, bias, train_cols, loss_fn, ix=None):
+        """One outer batch: META_BATCH tasks, FO-MAML. Accumulates .grad on the shared init; returns the query loss.
+        ix: forecast origins of the batch (for the support / query overlap count and the disjoint option)."""
         params = [p for p in model.parameters() if p.requires_grad]
         theta = [p.detach().clone() for p in params]
         B, total = x.shape[0], 0.0
         has = ~self.hold
-        for xc, yc in zip(x.chunk(META_BATCH, 0), y.chunk(META_BATCH, 0)):
+        if getattr(model, 'mean_scope', 'legacy') != 'legacy':
+            model.mean_scope = 'seen'                           # training: held-out sensors never in the mean
+        ixs = ix.chunk(META_BATCH, 0) if ix is not None else [None] * len(x.chunk(META_BATCH, 0))
+        for xc, yc, ic in zip(x.chunk(META_BATCH, 0), y.chunk(META_BATCH, 0), ixs):
             K = KS[int(torch.randint(0, len(KS), (1,), device=self.dev, generator=self.gen))]
-            lo = int(torch.randint(0, self.t_end - K * 288 + 1, (1,), device=self.dev, generator=self.gen))
-            hi = lo + K * 288
+            lo, hi = self._support_period(K, ic)
             perm = self.known[torch.randperm(len(self.known), device=self.dev, generator=self.gen)]
             tgt = perm[:max(1, int(TARGET_FRAC * len(self.known)))]
             model.sc_feats = self.feats(lo, hi, has, GRU_WIN, True)
@@ -152,21 +187,39 @@ class SupportTasks:
             total += l.item() * len(xc) / B
         return total
 
-    @contextmanager
-    def deployed(self, model, k, bias, end=0):
-        """k = 'val': inner loop on the known sensors' last 7 days (targets = known); k = '1'/'3'/'7'/'full': targets =
-        unseen sensors, support = everyone's k days ending `end` days before the end of training ('full' = [0, t_end)).
-        Parameters are adapted in place and restored on exit."""
+    def window(self, k, end=0):
+        """Support period [lo, hi) of a deployment. v2: protocol.history_window (day-aligned, shared by every method);
+        'val' = the 7 complete days before the history anchor. v1: relative to t_end (end of the training sequence)."""
+        if self.grid is not None:
+            import protocol
+            s0, D, spd = self.grid
+            if k == 'val':
+                return protocol.history_window(7, 0, s0, D, spd)
+            return protocol.history_window('full' if k == 'full' else int(k), int(end), s0, D, spd)
         hi = self.t_end
         if k == 'val':
-            lo, has, tgt = hi - 7 * 288, ~self.hold, self.known
+            return hi - 7 * 288, hi
+        hi = self.t_end - (0 if k == 'full' else int(end)) * 288
+        return (0 if k == 'full' else hi - int(k) * 288), hi
+
+    @contextmanager
+    def deployed(self, model, k, bias, end=0):
+        """k = 'val': inner loop on the known sensors' 7-day support (targets = known); k = '1'/'3'/'7'/'full': targets =
+        unseen sensors, support = everyone's k days ending `end` days before the history anchor (v2).
+        Parameters are adapted in place and restored on exit. Network-mean scope (v2): seen sensors for 'val' (model
+        selection must not see the held-out sensors), all sensors at test."""
+        lo, hi = self.window(k, end)
+        if k == 'val':
+            has, tgt = ~self.hold, self.known
         else:
-            hi = self.t_end - (0 if k == 'full' else int(end)) * 288
-            lo = 0 if k == 'full' else hi - int(k) * 288
             has, tgt = torch.ones(self.N, dtype=torch.bool, device=self.dev), self.unseen
+            self.windows[(str(k), int(end))] = [int(lo), int(hi)]
         params = [p for p in model.parameters() if p.requires_grad]
         theta = [p.detach().clone() for p in params]
         was = model.training
+        scope = getattr(model, 'mean_scope', 'legacy')
+        if scope != 'legacy':
+            model.mean_scope = 'seen' if k == 'val' else 'all'
         model.eval()
         model.sc_feats = self.feats(lo, hi, has, SUP_BS_TEST, False)
         self.adapt(model, params, self.origins(lo, hi), tgt, SUP_BS_TEST, False, bias)
@@ -177,3 +230,4 @@ class SupportTasks:
                 for p, t in zip(params, theta):
                     p.copy_(t)
             model.train(was)
+            model.mean_scope = scope

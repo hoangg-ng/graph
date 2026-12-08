@@ -1,5 +1,7 @@
 # Forecasting new traffic sensors relative to the network mean
 
+> **2026-12-03:** the numbers in this README were produced with evaluation protocol v1, which has the spatial / temporal leakage and window issues listed in [`PROTOCOL_V2.md`](PROTOCOL_V2.md). Corrected (v2) runs are pending; v1 and v2 numbers are not comparable.
+
 When a sensor is added to a road network, a traffic forecaster has to predict it with little or no history. Most recent forecasters tell sensors apart with a learned embedding per sensor, and that embedding is untrained for a new sensor. We model every sensor relative to the network mean. The network mean is the shared state of the network at each time step. A sensor's identity is its hourly profile divided by the network mean over the same days. The model is trained on identities estimated from random short windows, so it learns to use the noisy identity that a new sensor with a few days of data actually has.
 
 Setting in short: a sensor is added to a network whose forecaster is already trained. The new sensor reports live readings from the moment it is installed, and it may also have 0, 1, 3 or 7 days (or more) of stored past data. We forecast it without retraining the model. Datasets, protocol and baselines are defined in section 3. Per-run tables and the full research history: [`experiment_log.md`](experiment_log.md), [`research_design.md`](research_design.md).
@@ -24,7 +26,7 @@ The forecast for sensor *i* at time *t* follows a factor model, *y*_it = *λ*_i 
 |---|---|---|
 | Network mean | each layer adds tanh(*c*_b) · mean over sensors of the hidden states, shared by every sensor | *f*_t |
 | Relative profile (identity) | 24 hourly values of log(sensor flow + 1) − log(network-mean flow of the known sensors + 1), averaged over the days of data the sensor has, on the same days and hours | *λ*_i |
-| Window training | every batch, each sensor's identity is recomputed from a random window of its training data: 1–7 days at a random position, the whole span with probability 0.3, or no days at all with probability 0.1 | trains the model on the noisy *λ*_i a new sensor has |
+| Window training | every batch, each sensor's identity is recomputed from a random window of its training data: 1–7 days at a random position, or the whole span (drawn with probability `--id_pfull 0.3`), then replaced by no days at all with probability `--id_p0 0.1`; the resulting shares are whole span 27 %, 0 days 10 %, 1–7 days 63 % (`WindowIdentity.sample_probs()`) | trains the model on the noisy *λ*_i a new sensor has |
 | Network-mean prior | with no days of data a sensor's identity is the prior "behaves like the network mean" (all 24 log ratios = 0); a k-day identity is shrunk toward it with weight k / (k + *τ*) per hour, *τ* = day-to-day variance / between-sensor variance of the known sensors' identities | *λ*_i when data are scarce |
 
 Dividing by the network mean cancels day effects such as weekends, holidays and weather, because the sensor and the mean see the same day. A 1-day relative profile identifies the right sensor among all sensors 66 % of the time on PEMS04, against 39 % for the raw profile (PEMS08: 54 % vs 34 %). Window training removes the gap between how identity is seen in training (exact, whole span) and at test time (noisy, a few days).
