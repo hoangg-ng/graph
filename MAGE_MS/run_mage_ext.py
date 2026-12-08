@@ -14,7 +14,7 @@ Runner (differs from run_robust.py only in bookkeeping):
   * <out>.meta.json next to every output: wall time, GPU name / index, concurrent steps on that GPU, host, git commit.
 Usage
   python run_mage_ext.py make  [--tag robust_mage_ext] [--datasets PEMS03,PEMS07] [--smoke]
-  python run_mage_ext.py run   [--tag ...] --gpus 0,1,2,3 --per_gpu 2 [--only NAME,...]
+  python run_mage_ext.py run   [--tag ...] --gpus 0,1,2,3 --per_gpu 2 [--only NAME,...] [--reserve 0:18500,2:18500]
   python run_mage_ext.py list  [--tag ...]
   python run_mage_ext.py retry [--tag ...]
 """
@@ -140,6 +140,7 @@ def gpu_state():
 
 
 OURS_PIDS = set()
+RESERVE = {}          # gpu -> MiB counted as used by others at least (--reserve 0:18500,2:18500)
 RUNNING = {}          # gpu -> list of need_mb of our running steps
 
 
@@ -148,6 +149,7 @@ def claim(P, lock, gpu, only=None):
         J = json.load(open(P['jobs']))
         st = gpu_state()
         tot, oth = st[int(gpu)]
+        oth = max(oth, RESERVE.get(int(gpu), 0))   # memory kept free for other programs even if they unload (e.g. ollama)
         free = tot - oth - sum(RUNNING.get(gpu, []))
         for c in J['chains']:
             if all(valid(s['out']) for s in c['steps']):
@@ -245,6 +247,7 @@ def cmd_run(a):
     os.makedirs(P['claim'], exist_ok=True)
     lock = threading.Lock()
     only = set(a.only.split(',')) if a.only else None
+    RESERVE.update({int(k): int(v) for k, v in (x.split(':') for x in a.reserve.split(',') if x)})
     T = [threading.Thread(target=worker, args=(P, g, i, lock, only)) for g in a.gpus.split(',') for i in range(a.per_gpu)]
     for t in T:
         t.start()
@@ -290,5 +293,6 @@ if __name__ == '__main__':
     p.add_argument('--gpus', default='0')
     p.add_argument('--per_gpu', type=int, default=1)
     p.add_argument('--only', default='')
+    p.add_argument('--reserve', default='', help='run: GPU:MiB,... memory treated as used by other programs at least')
     a = p.parse_args()
     {'make': cmd_make, 'run': cmd_run, 'list': cmd_list, 'retry': cmd_retry}[a.cmd](a)
