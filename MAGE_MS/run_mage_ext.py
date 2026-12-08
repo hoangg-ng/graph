@@ -51,8 +51,9 @@ def robust_defs():
 
 R = robust_defs()
 B, ENDS, METHODS, DRAWS = R['B'], R['ENDS'], R['METHODS'], R['DRAWS']
-# estimated GPU memory need (MiB) per step, from the smoke runs (peak allocated x ~1.5 for the CUDA context etc.)
-NEED = {('PEMS03', False): 4000, ('PEMS03', True): 12000, ('PEMS07', False): 8000, ('PEMS07', True): 23000}
+# GPU memory need (MiB, as nvidia-smi reports it) per step: PEMS07 measured 6.0 GB (smoke), the others scaled from it and from
+# Hoang's PEMS04 runs (peak allocated 1.5 GB, SC-SAMG 6.5 GB) by the number of sensors, with ~10 % margin
+NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000}
 
 
 def need_mb(ds, method):
@@ -153,7 +154,7 @@ def claim(P, lock, gpu, only=None):
                 continue
             if only and c['name'] not in only:
                 continue
-            if c['need_mb'] > free:
+            if need_mb(c['dataset'], c['method']) > free:      # current NEED table, not the value stored at make time
                 continue
             f = f"{P['claim']}/{c['name']}"
             if os.path.exists(f):
@@ -170,6 +171,7 @@ def claim(P, lock, gpu, only=None):
                 continue
             with os.fdopen(fd, 'w') as fh:
                 json.dump(dict(host=socket.gethostname(), pid=os.getpid(), gpu=gpu, time=time.time()), fh)
+            c['need_mb'] = need_mb(c['dataset'], c['method'])
             RUNNING.setdefault(gpu, []).append(c['need_mb'])
             return c, False
         pending = any(not all(valid(s['out']) for s in c['steps']) and (not only or c['name'] in only)
