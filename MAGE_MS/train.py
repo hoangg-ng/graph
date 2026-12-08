@@ -381,6 +381,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
                        hold_seed=a.hold_seed, **_end_summary(ends, out_all, ends_out)), open(a.out, 'w'))
         return
     best, best_state, wait, ep_times, log = float('inf'), None, 0, [], []
+    t_train0 = time.time()                    # 2026-12-08 (Jiwon): total training wall time, logged only
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
     for ep in range(a.epochs):
@@ -448,8 +449,15 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
             print(f'ep {ep+1} train {np.mean(losses):.3f} val {vmae:.3f} best {best:.3f} {ep_times[-1]:.1f}s', flush=True)
         if wait >= a.patience:
             break
+    train_total_s = time.time() - t_train0
     model.load_state_dict(best_state[0]); bias = best_state[1]
+    if dev.type == 'cuda':
+        torch.cuda.synchronize(dev)
+    t_inf0 = time.time()
     P, Y = predict('test')
+    if dev.type == 'cuda':
+        torch.cuda.synchronize(dev)
+    test_infer_s = time.time() - t_inf0     # 2026-12-08 (Jiwon): whole test split, logged only
     per_h = [[v.item() for v in masked_metrics(P[:, h], Y[:, h])] for h in range(a.horizon)]
     avg = [v.item() for v in masked_metrics(P, Y)]
     unseen = None
@@ -461,6 +469,7 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
     res = dict(vars(a), params=n_total, enc_params=n_enc, epochs_run=len(log), best_val_mae=best,
                test_mae=avg[0], test_rmse=avg[1], test_mape=avg[2], per_horizon=per_h,
                train_s_per_epoch=float(np.mean(ep_times)),
+               train_total_s=train_total_s, test_infer_s=test_infer_s, n_test_samples=int(len(idx['test'])),
                peak_mem_mb=torch.cuda.max_memory_allocated(dev) / 2**20 if dev.type == "cuda" else 0.0, log=log,
                graph_entropy=streams.graph_entropy(model) if a.arm else None,
                switched_at=getattr(model, 'switched', None), unseen=unseen)

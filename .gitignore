@@ -25,3 +25,6 @@ __pycache__/
 /MAGE_MS/others/STAEformer/
 /MAGE_MS/others/ASTGCN-r-pytorch/
 /MAGE_MS/others/logs/
+/MAGE_MS/results/robust_mage_ext_smoke/
+/MAGE_MS/data_w288
+/MAGE_MS/raw
