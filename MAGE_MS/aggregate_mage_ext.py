@@ -95,7 +95,7 @@ def main():
          'Air quality (prep_air.py, same v1 rules; target PM2.5): KnowAir 3-hourly (12 -> 12 steps = 36 h -> 36 h; PM2.5 = 0 '
          'counted as a value, MAPE over non-zero targets; PCA 4 components), CCAQ hourly (12 h -> 12 h). KnowAir 1 day = 8 '
          'steps cannot hold one 12 + 12 sample: Cini / EAC fine-tuning and SC-SAMG have no 1-day result (–), and SC-SAMG '
-         'trains with 3- and 7-day support tasks only. Cells may be incomplete while runs are going: '
+         'trains with 3- and 7-day support tasks only. Generated: '
          + __import__('time').strftime('%Y-%m-%d %H:%M') + '.', '']
     for ds in src:
         for i, t in ((0, 'MAE'), (1, 'RMSE'), (2, 'MAPE (%)')):
