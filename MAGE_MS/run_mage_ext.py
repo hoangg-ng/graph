@@ -53,8 +53,9 @@ R = robust_defs()
 B, ENDS, METHODS, DRAWS = R['B'], R['ENDS'], R['METHODS'], R['DRAWS']
 # GPU memory need (MiB, as nvidia-smi reports it) per step: PEMS07 measured 6.0 GB (smoke), the others scaled from it and from
 # Hoang's PEMS04 runs (peak allocated 1.5 GB, SC-SAMG 6.5 GB) by the number of sensors, with ~10 % margin
+# air SC-SAMG: measured 2026-12-09 (nvidia-smi) KnowAir 3.0 GB, CCAQ 5.3 GB -> 3500 / 6000
 NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000,
-        ('KnowAir', False): 3000, ('KnowAir', True): 10500, ('CCAQ', False): 3000, ('CCAQ', True): 10500}
+        ('KnowAir', False): 3000, ('KnowAir', True): 3500, ('CCAQ', False): 3000, ('CCAQ', True): 6000}
 # 2026-12-09 air quality (prep_air.py, v1 format): only dataset-dependent arguments differ from run_robust.py's B.
 # Steps per day come from his.npz (KnowAir 8, CCAQ 24). KnowAir: PM2.5 = 0 is a real value (not masked) and the PCA
 # embedding keeps 4 components of its 8-point day curve (CCAQ, PeMS: 8).

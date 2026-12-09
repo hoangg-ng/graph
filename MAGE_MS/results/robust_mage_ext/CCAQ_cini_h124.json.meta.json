@@ -1,0 +1,43 @@
+{
+ "name": "CCAQ_cini_h124",
+ "kind": "train",
+ "argv": [
+  "--dataset",
+  "CCAQ",
+  "--seq_len",
+  "12",
+  "--arm",
+  "mage",
+  "--seed",
+  "0",
+  "--tf32",
+  "1",
+  "--data_dir",
+  "data_air",
+  "--holdout",
+  "0.2",
+  "--mask_unseen_all",
+  "1",
+  "--identity",
+  "cini",
+  "--hold_seed",
+  "124",
+  "--out",
+  "results/robust_mage_ext/CCAQ_cini_h124.json"
+ ],
+ "gpu_index": 3,
+ "gpu": "NVIDIA GeForce RTX 3090, 535.309.01",
+ "host": "user-System-Product-Name",
+ "git": {
+  "commit": "7079eaa49f1c043923e844705ee37ea9fbfd87b2",
+  "branch": "jiwon3-261209",
+  "dirty": false
+ },
+ "python": "/home/user/yes/envs/jiwon-mage/bin/python",
+ "start": "2026-12-09 10:43:25",
+ "concurrent_steps_on_gpu": 2,
+ "end": "2026-12-09 11:10:20",
+ "wall_s": 1614.8363184928894,
+ "rc": 0,
+ "ok": true
+}
