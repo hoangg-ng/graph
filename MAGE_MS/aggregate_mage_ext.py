@@ -91,7 +91,12 @@ def main():
          'Format and statistics as results/samebb/samebb_table_mage.md (std = np.std, ddof 0, over the draws; within a '
          'draw the k-day history ends 0..6 days before the end of training and the 7 results are averaged). PEMS04 / '
          'PEMS08: Hoang\'s runs (results/robust_mage, commit d1f50b3), not retrained. Other datasets: run_mage_ext.py with '
-         'the same run_robust.py definitions. [n] = number of draws if fewer than 3. Bold = best mean in column.', '']
+         'the same run_robust.py definitions. [n] = number of draws if fewer than 3. Bold = best mean in column.', '',
+         'Air quality (prep_air.py, same v1 rules; target PM2.5): KnowAir 3-hourly (12 -> 12 steps = 36 h -> 36 h; PM2.5 = 0 '
+         'counted as a value, MAPE over non-zero targets; PCA 4 components), CCAQ hourly (12 h -> 12 h). KnowAir 1 day = 8 '
+         'steps cannot hold one 12 + 12 sample: Cini / EAC fine-tuning and SC-SAMG have no 1-day result (–), and SC-SAMG '
+         'trains with 3- and 7-day support tasks only. Cells may be incomplete while runs are going: '
+         + __import__('time').strftime('%Y-%m-%d %H:%M') + '.', '']
     for ds in src:
         for i, t in ((0, 'MAE'), (1, 'RMSE'), (2, 'MAPE (%)')):
             if not any((ds, m, d) in cells for m, _, _ in METHODS for d in D):
