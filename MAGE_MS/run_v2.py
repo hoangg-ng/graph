@@ -54,6 +54,8 @@ METHODS = {
     'ours_prior_known': ('ablation', OURS + ['--id_prior', 'known'], []),     # Hrel with the seen-mean prior (as PCA)
     # diagnostic: SC-SAMG with the v1 budget (20 epochs), for the convergence comparison (9.3)
     'scsamg_e20': ('scsamg_budget', ['--identity', 'scsamg', '--epochs', '20'], ['--eval_days', '1,3,7,full']),
+    # 2026-12-10 (user request): learned per-sensor embedding, for the problem slide (unseen sensors have no trained row)
+    'learned': ('problem', ['--identity', 'learned'], []),
     'scsamg_disjoint': ('scsamg_budget', ['--identity', 'scsamg', '--sc_disjoint', '1'], ['--eval_days', '1,3,7,full']),
 }
 
