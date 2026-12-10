@@ -53,10 +53,13 @@ R = robust_defs()
 B, ENDS, METHODS, DRAWS = R['B'], R['ENDS'], R['METHODS'], R['DRAWS']
 # GPU memory need (MiB, as nvidia-smi reports it) per step: PEMS07 measured 6.0 GB (smoke), the others scaled from it and from
 # Hoang's PEMS04 runs (peak allocated 1.5 GB, SC-SAMG 6.5 GB) by the number of sensors, with ~10 % margin
-NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000}
+NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS04', False): 3000, ('PEMS04', True): 10500,
+        ('PEMS08', False): 3000, ('PEMS08', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000}
 
 
 def need_mb(ds, method):
+    if method.startswith('stae_'):
+        return STAE_NEED[ds]
     return NEED.get((ds, method == 'scsamg'), 23000)
 
 
@@ -73,7 +76,53 @@ def valid(p):
         return False
 
 
+def make_chains_v2(a):
+    """2026-12-10: full MAGE under protocol v2 = run_v2.py's chains (slim MAGE v2: data_v2, seen-only normalisation,
+    target split, common history windows, phase-scoped node mixing, <= 300 epochs incl. SC-SAMG, --log_val_legacy
+    diagnostic) with only the backbone changed: --arm lite -> --arm mage. No --mask_unseen_all: training / validation
+    read seen sensors only, test every sensor (as slim v2); see streams.py / PROTOCOL_V2.md."""
+    import run_v2
+    ns = argparse.Namespace(groups='main,ablation,problem', datasets=a.datasets, draws='123,124,125', seeds='0',
+                            scsamg_epochs=300, smoke=a.smoke, tag=a.tag)
+    out = []
+    for c in run_v2.make_chains(ns):
+        if a.methods and c['method'] not in a.methods.split(','):
+            continue
+        for s_ in c['steps']:
+            av = s_['argv']; i = av.index('--arm'); assert av[i + 1] == 'lite'; av[i + 1] = 'mage'
+            assert '--mask_unseen_all' not in av
+        c['need_mb'] = need_mb(c['dataset'], c['method'])
+        out.append(c)
+    out.sort(key=lambda c: (c['method'] != 'scsamg', -c['need_mb'], c['hold_seed']))
+    return out
+
+
+STAE_NEED = {'PEMS03': 8000, 'PEMS04': 8000, 'PEMS07': 22000, 'PEMS08': 5000}   # PEMS07: N x N attention, own GPU
+
+
+def make_chains_stae(a):
+    """2026-12-10: STAEformer (main's comparison: none / history encoder + episodes / encoder, full histories only) under
+    protocol v2, others/stae_v2.py (one process trains and evaluates)."""
+    out = []
+    for h in (123, 124, 125):
+        for ds in a.datasets.split(','):
+            for cfg in ('none', 'enc', 'enc_full'):
+                name = f'{ds}_stae_{cfg}_h{h}_s0'
+                o = f'results/{a.tag}/{name}.json'
+                smoke = ['--epochs', '1', '--max_batches', '10'] if a.smoke else []
+                out.append(dict(name=name, dataset=ds, method=f'stae_{cfg}', hold_seed=h, need_mb=STAE_NEED[ds],
+                                steps=[dict(kind='train', out=o, script='others/stae_v2.py',
+                                            argv=['--dataset', ds, '--config', cfg, '--hold_seed', str(h), '--seed', '0']
+                                            + smoke + ['--out', o])]))
+    out.sort(key=lambda c: (-c['need_mb'], c['hold_seed']))
+    return out
+
+
 def make_chains(a):
+    if a.proto == 'v2':
+        return make_chains_v2(a)
+    if a.proto == 'stae_v2':
+        return make_chains_stae(a)
     out = []
     for h in DRAWS:
         for ds in a.datasets.split(','):
@@ -220,8 +269,8 @@ def worker(P, gpu, i, lock, only=None):
                             concurrent_steps_on_gpu=len(RUNNING.get(gpu, [])))
                 t0 = time.time()
                 with open(log, 'w') as f:
-                    f.write('$ ' + ' '.join([PY, 'train.py'] + s['argv']) + '\n'); f.flush()
-                    p = subprocess.Popen([PY, 'train.py'] + s['argv'], cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
+                    f.write('$ ' + ' '.join([PY, s.get('script', 'train.py')] + s['argv']) + '\n'); f.flush()
+                    p = subprocess.Popen([PY, s.get('script', 'train.py')] + s['argv'], cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
                     OURS_PIDS.add(p.pid)
                     rc = p.wait()
                     OURS_PIDS.discard(p.pid)
@@ -290,6 +339,8 @@ if __name__ == '__main__':
     p.add_argument('--tag', default='robust_mage_ext')
     p.add_argument('--datasets', default='PEMS03,PEMS07')
     p.add_argument('--smoke', action='store_true')
+    p.add_argument('--proto', default='v1', choices=['v1', 'v2', 'stae_v2'], help='make: v2 = slim MAGE v2 chains with --arm mage; stae_v2 = STAEformer v2')
+    p.add_argument('--methods', default='', help='make --proto v2: comma list of run_v2.py method names')
     p.add_argument('--gpus', default='0')
     p.add_argument('--per_gpu', type=int, default=1)
     p.add_argument('--only', default='')

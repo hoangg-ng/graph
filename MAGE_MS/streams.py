@@ -288,7 +288,12 @@ class MAGEStream(M.MAGE):
         else:
             ap = lambda m, v: m(v)
         hs = [ap(enc, _pool(x, s)) + prompt for s, enc in zip(self.scales, self.encoders)]
-        kn = self.mean_mask if (self.mask_all and self.mean_mask is not None) else None
+        if self.mask_all and self.mean_mask is not None:
+            kn = self.mean_mask                # Hoang's v1 leak fix: unseen sensors out of the hubs in every phase
+        elif self.mean_scope in ('seen', 'all'):
+            kn = self.mean_nodes()             # 2026-12-10 protocol v2 for full MAGE: hubs read the same nodes as the slim
+        else:                                  # mean term (training / validation: seen nodes; test: every node)
+            kn = None                          # legacy (v1 runs without mask_all): unchanged
         zs, topk1 = stream_block(self.backbone1, hs, bias[0], self.mode, self.gamma, self.lam_e(0), self.c(0), kn)
         xs, topk2 = stream_block(self.backbone2, zs, bias[1], self.mode, self.gamma, self.lam_e(1), self.c(1), kn)
         xs, topk3 = stream_block(self.backbone3, [h - x for h, x in zip(hs, xs)], bias[2], self.mode, self.gamma,
@@ -303,14 +308,19 @@ class MAGEStream(M.MAGE):
             return out, torch.stack([torch.bincount(t.flatten(), minlength=K) for t in (topk1, topk2, topk3)])
         return out
 
-    def fill_unseen_experts(self, unseen):
-        """2026-12-07, full MAGE at test: a new sensor's hub->sensor rows of E1 (never trained) := mean of the known rows."""
+    def fill_unseen_experts(self, unseen, hub_read=False):
+        """2026-12-07, full MAGE at test: a new sensor's hub->sensor rows of E1 (never trained) := mean of the known rows.
+        hub_read (2026-12-10, protocol v2, test scope 'all'): the sensor->hub logits of E2 for new sensors (never trained:
+        masked out of every training / validation step) := mean of the known sensors' logits, so a new sensor enters
+        each hub with the weight of an average known sensor."""
         if self.mode == 'lite':
             return
         known = torch.ones(self.node_num, dtype=torch.bool, device=unseen.device); known[unseen] = False
         with torch.no_grad():
             for bk in (self.backbone1, self.backbone2, self.backbone3):
                 bk.attn.E1[:, :, unseen] = bk.attn.E1[:, :, known].mean(2, keepdim=True)
+                if hub_read:
+                    bk.attn.E2[..., unseen] = bk.attn.E2[..., known].mean(-1, keepdim=True)
 
     def encoder_params(self):
         return models.n_params(self.encoders)

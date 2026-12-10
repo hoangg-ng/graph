@@ -64,7 +64,8 @@ class Base(unittest.TestCase):
 def run(tmp, ds, tag, extra, eval_ckpt=None, eval_extra=()):
     import train
     out = os.path.join(tmp, 'res', f'{ds}_{tag}.json')
-    base = ['--dataset', ds, '--data_dir', tmp, '--device', 'cpu', '--seq_len', '12', '--arm', 'lite', '--seed', '0',
+    base = ['--dataset', ds, '--data_dir', tmp, '--device', 'cpu', '--seq_len', '12', '--arm', os.environ.get('TEST_ARM', 'lite'), '--seed', '0',   # 2026-12-10: TEST_ARM=mage for full MAGE v2
+           
             '--holdout', '0.2', '--hold_seed', '123', '--bs', '16', '--epochs', '2', '--max_batches', '3',
             '--scpt_steps', '5'] + list(extra)
     if eval_ckpt:
@@ -90,6 +91,7 @@ IDS = {
     'cini': ['--identity', 'cini'],
     'eac': ['--identity', 'eac'],
     'scsamg': ['--identity', 'scsamg', '--epochs', '1', '--max_batches', '2'],
+    'learned': ['--identity', 'learned'],                 # 2026-12-10
 }
 
 
@@ -335,7 +337,10 @@ class TestEndToEnd(Base):
         rA, _ = run(self.tmp, 'SYNA', 'ours_legacy', args)
         rB, _ = run(self.tmp, 'SYNB', 'ours_legacy', args)
         a, b = np.array(rA['log']), np.array(rB['log'])
-        np.testing.assert_allclose(a[:, 1], b[:, 1], atol=1e-6)   # training loss: already seen-only in v1
+        if os.environ.get('TEST_ARM', 'lite') == 'mage':   # 2026-12-10: full MAGE legacy (no --mask_unseen_all) also
+            self.assertFalse(np.allclose(a[:, 1], b[:, 1], atol=1e-6))   # reads held-out nodes in the training hubs
+        else:
+            np.testing.assert_allclose(a[:, 1], b[:, 1], atol=1e-6)   # training loss: already seen-only in v1
         self.assertFalse(np.allclose(a[:, 2], b[:, 2], atol=1e-6))  # validation MAE: moved by held-out nodes
 
     def test_log_val_legacy(self):

@@ -160,7 +160,9 @@ class Attention(nn.Module):
             o = override(owner, att)
             att = att if o is None else o
             mm = getattr(owner, 'mean_mask', None)
-            if mm is not None and owner.fixed == 'mean' and self.training:   # unseen-sensor test: average only over training sensors
+            # unseen-sensor test: average only over training sensors. 2026-12-10 (protocol v2, stae_v2.py): owner.mean_scope
+            # 'seen' also restricts VALIDATION (eval mode) to the seen sensors; 'all' / unset (main's runs) = as before
+            if mm is not None and owner.fixed == 'mean' and (self.training or getattr(owner, 'mean_scope', None) == 'seen'):
                 w = mm.to(att.dtype) / mm.sum()
                 att = w.expand_as(att).clone()
             if owner.fixed == 'mean_sim':

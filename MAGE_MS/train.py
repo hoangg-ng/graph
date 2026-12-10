@@ -271,7 +271,8 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
         if hasattr(model, 'mean_scope') and a.val_mean == 'seen':
             explicit_scope = True
             model.mean_scope = 'seen'
-        if not (a.arm and streams.ARMS[a.arm][1] == 'lite') or a.arm in ('lite_cof', 'lite_road') or a.arm.startswith('lite_r'):
+        full_v2 = a.arm == 'mage' and explicit_scope   # 2026-12-10: graph-expert hubs follow the phase scope (streams.py)
+        if not full_v2 and (not (a.arm and streams.ARMS[a.arm][1] == 'lite') or a.arm in ('lite_cof', 'lite_road') or a.arm.startswith('lite_r')):
             print('WARNING: this model mixes nodes outside the network-mean term (graph experts / structure); '
                   'held-out nodes are not isolated from the seen nodes', flush=True)
 
@@ -377,8 +378,10 @@ def main(argv=None):   # argv: list of arguments (batch_run.py runs several jobs
         model.load_state_dict(ck['state']); bias = ck['bias']
         scope('test')                          # test: new sensors are live, the network mean covers every node
         hc = torch.from_numpy(np.where(hold)[0]).to(dev)
-        if a.mask_unseen_all and hasattr(model, 'fill_unseen_experts'):
-            model.fill_unseen_experts(hc)      # full MAGE: untrained expert rows of new sensors -> mean of known rows
+        if (a.mask_unseen_all or explicit_scope) and hasattr(model, 'fill_unseen_experts'):
+            # full MAGE: untrained expert rows of new sensors -> mean of known rows; v2 (test scope 'all', no
+            # mask_all): also their hub-read logits, so new sensors enter the hubs like an average known sensor
+            model.fill_unseen_experts(hc, hub_read=explicit_scope and not a.mask_unseen_all)
         kmask = torch.from_numpy(~hold).to(dev)
         ends = [int(v) for v in a.hist_ends.split(',')]
         prof0 = model.profile.clone() if hasattr(model, 'profile') and model.profile is not None else None
