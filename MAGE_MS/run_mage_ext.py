@@ -13,7 +13,7 @@ Runner (differs from run_robust.py only in bookkeeping):
     need of our running steps) >= its estimated need; processes of other users / programs are never touched;
   * <out>.meta.json next to every output: wall time, GPU name / index, concurrent steps on that GPU, host, git commit.
 Usage
-  python run_mage_ext.py make  [--tag robust_mage_ext] [--datasets PEMS03,PEMS07] [--smoke]
+  python run_mage_ext.py make  [--tag robust_mage_ext] [--datasets PEMS03,PEMS07] [--methods none,pca_win_prior,learned] [--smoke]
   python run_mage_ext.py run   [--tag ...] --gpus 0,1,2,3 --per_gpu 2 [--only NAME,...] [--reserve 0:18500,2:18500]
   python run_mage_ext.py list  [--tag ...]
   python run_mage_ext.py retry [--tag ...]
@@ -54,13 +54,21 @@ B, ENDS, METHODS, DRAWS = R['B'], R['ENDS'], R['METHODS'], R['DRAWS']
 # GPU memory need (MiB, as nvidia-smi reports it) per step: PEMS07 measured 6.0 GB (smoke), the others scaled from it and from
 # Hoang's PEMS04 runs (peak allocated 1.5 GB, SC-SAMG 6.5 GB) by the number of sensors, with ~10 % margin
 # air SC-SAMG: measured 2026-12-09 (nvidia-smi) KnowAir 3.0 GB, CCAQ 5.3 GB -> 3500 / 6000
-NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000,
+NEED = {('PEMS03', False): 3000, ('PEMS03', True): 10500, ('PEMS04', False): 3000, ('PEMS04', True): 10500,
+        ('PEMS08', False): 3000, ('PEMS08', True): 10500, ('PEMS07', False): 6500, ('PEMS07', True): 23000,
         ('KnowAir', False): 3000, ('KnowAir', True): 3500, ('CCAQ', False): 3000, ('CCAQ', True): 6000}
 # 2026-12-09 air quality (prep_air.py, v1 format): only dataset-dependent arguments differ from run_robust.py's B.
 # Steps per day come from his.npz (KnowAir 8, CCAQ 24). KnowAir: PM2.5 = 0 is a real value (not masked) and the PCA
 # embedding keeps 4 components of its 8-point day curve (CCAQ, PeMS: 8).
 DATA_DIR = {'KnowAir': 'data_air', 'CCAQ': 'data_air'}
 DS_EXTRA = {'KnowAir': ['--mask_zero', '0', '--id_pca_k', '4']}
+AIR = ('KnowAir', 'CCAQ')
+# 2026-12-10 (user request): methods not in run_robust.py, run with the same B / ENDS / draws (make --methods ...)
+EXTRA_METHODS = {
+    'none': (['--identity', 'none'], [], None),
+    'pca_win_prior': (['--identity', 'wpca', '--id_window', '1', '--id_p0', '0.1', '--id_shrink', '1'], [], None),  # = ours but the PCA profile
+    'learned': (['--identity', 'learned'], [], None),                                                              # problem slide
+}
 
 
 def ds_base(ds):
@@ -91,8 +99,8 @@ def make_chains(a):
     out = []
     for h in DRAWS:
         for ds in a.datasets.split(','):
-            for m in METHODS:
-                idarg, evarg, _ = METHODS[m]
+            for m in (a.methods.split(',') if a.methods else METHODS):
+                idarg, evarg, _ = {**METHODS, **EXTRA_METHODS}[m]
                 base = ['--dataset', ds] + ds_base(ds) + idarg + ['--hold_seed', str(h)]
                 smoke = ['--epochs', '1'] if a.smoke else []
                 tr, ck, ev = (f'results/{a.tag}/{ds}_{m}_h{h}.json', f'results/{a.tag}/ckpt/{ds}_{m}_h{h}.pt',
@@ -105,7 +113,8 @@ def make_chains(a):
                     dict(kind='train', out=tr, argv=base + smoke + ['--out', tr]),
                     dict(kind='eval', out=ev, argv=base + smoke + ['--eval_ckpt', ck, '--out', ev] + ends + evx)]))
     # long SC-SAMG chains first, then the big dataset first, draw 123 first
-    out.sort(key=lambda c: (c['method'] != 'scsamg', -c['need_mb'], c['hold_seed']))
+    # 2026-12-09 (user rule): air-quality datasets always after PeMS
+    out.sort(key=lambda c: (c['dataset'] in AIR, c['method'] != 'scsamg', -c['need_mb'], c['hold_seed']))
     return out
 
 
@@ -303,6 +312,7 @@ if __name__ == '__main__':
     p.add_argument('cmd', choices=['make', 'run', 'list', 'retry'])
     p.add_argument('--tag', default='robust_mage_ext')
     p.add_argument('--datasets', default='PEMS03,PEMS07')
+    p.add_argument('--methods', default='', help='make: comma list (default: run_robust.py METHODS); also none, pca_win_prior, learned')
     p.add_argument('--smoke', action='store_true')
     p.add_argument('--gpus', default='0')
     p.add_argument('--per_gpu', type=int, default=1)

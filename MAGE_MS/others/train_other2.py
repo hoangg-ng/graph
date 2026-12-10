@@ -16,6 +16,9 @@ import time
 import numpy as np
 import pandas as pd
 import torch
+
+# 2026-12-10 (Jiwon): output folder, default unchanged (STAE_RES=results_stae_ext keeps main's results untouched)
+RES = os.environ.get('STAE_RES', 'results')
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -59,6 +62,10 @@ N, C = data.shape[1], data.shape[2]
 xo, yo = torch.arange(-11, 1, device=dev), torch.arange(1, 13, device=dev)
 e = pd.read_csv(f'{ROOT}/raw/ASTGNN/data/{a.dataset}/{a.dataset}.csv')
 src, dst = e.iloc[:, 0].values, e.iloc[:, 1].values
+if max(src.max(), dst.max()) >= N:   # 2026-12-10 (Jiwon): PEMS03's csv holds sensor ids; ASTGNN's <ds>.txt gives their order
+    order = {int(v): i for i, v in enumerate(open(f'{ROOT}/raw/ASTGNN/data/{a.dataset}/{a.dataset}.txt').read().split())}
+    assert len(order) == N, (len(order), N)
+    src, dst = np.array([order[int(v)] for v in src]), np.array([order[int(v)] for v in dst])
 
 
 def masked_mae(pred, y):
@@ -195,8 +202,8 @@ for ep in range(epochs):
     if patience and wait >= patience:
         break
 model.load_state_dict(best_state)
-os.makedirs(f'{HERE}/results', exist_ok=True)
-torch.save(best_state, f'{HERE}/results/{a.model}_{a.dataset}_s{a.seed}{TAG}.pt')   # save before the analysis
+os.makedirs(f'{HERE}/{RES}', exist_ok=True)
+torch.save(best_state, f'{HERE}/{RES}/{a.model}_{a.dataset}_s{a.seed}{TAG}.pt')   # save before the analysis
 
 # ---------------------------------------------------------------- analysis
 test = evaluate('test')
@@ -226,6 +233,6 @@ res = dict(id_resample=a.id_resample, pca_k=a.pca_k, id_dim=a.id_dim, id_noise=a
            best_val=best, epochs=len(log), mixing_entropy=H, entropy_support=support,
            road_neighbour_weight_vs_random=float(nb), top5_road_share=float(hit), top5_road_chance=float(chance),
            params=sum(t.numel() for t in model.parameters()), log=log)
-json.dump(res, open(f'{HERE}/results/{a.model}_{a.dataset}_s{a.seed}{TAG}.json', 'w'))
+json.dump(res, open(f'{HERE}/{RES}/{a.model}_{a.dataset}_s{a.seed}{TAG}.json', 'w'))
 print(f'RESULT {a.model} {a.dataset} test {test:.3f} | mixing->mean {test_uniform:.3f} ({test_uniform - test:+.3f}) | '
       f'entropy {H:.3f} over {support} | road-neighbour weight {nb:.2f}x random | top-5 road {100 * hit:.1f}% (chance {100 * chance:.1f}%)')

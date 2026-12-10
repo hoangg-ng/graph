@@ -46,7 +46,7 @@ def _end_summary(ends, first, rest):
     by = {str(ends[0]): first, **{str(e): v for e, v in rest.items()}}
     avg = {}
     for d, v in first.items():
-        vs = [by[str(e)][d] for e in ends if d in by[str(e)]]
+        vs = [by[str(e)][d] for e in ends if d in by.get(str(e), {})]   # history-free identities: e-independent (as v2)
         avg[d] = [float(np.mean([x[i] for x in vs])) for i in range(len(v))]
     return dict(unseen_all_ends=by, unseen_all_avg=avg)
 
