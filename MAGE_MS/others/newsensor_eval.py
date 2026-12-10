@@ -19,6 +19,9 @@ import sys
 import numpy as np
 import torch
 
+# 2026-12-10 (Jiwon): output folder, default unchanged (STAE_RES=results_stae_ext keeps main's results untouched)
+RES = os.environ.get('STAE_RES', 'results')
+
 import reimpl2
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
@@ -33,7 +36,7 @@ p.add_argument('--steps', type=int, default=400)
 a = p.parse_args()
 torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
 dev = torch.device(a.device)
-R = json.load(open(f'{HERE}/results/{a.tag}.json'))
+R = json.load(open(f'{HERE}/{RES}/{a.tag}.json'))
 assert R['identity'] in ('pca', 'rel', 'learned', 'enc') and R['holdout'] > 0, 'needs a holdout run'
 LEARNED = R['identity'] == 'learned'      # 2026-11-16: fit the learned embedding rows of the unseen sensors instead
 ds = R['dataset']; torch.manual_seed(R['seed'])
@@ -50,7 +53,7 @@ hold = np.zeros(N, bool); hold[rng.choice(N, int(round(R['holdout'] * N)), repla
 H = torch.from_numpy(np.where(hold)[0]).to(dev); S = torch.from_numpy(np.where(~hold)[0]).to(dev)
 xo, yo = torch.arange(-11, 1, device=dev), torch.arange(1, 13, device=dev)
 
-st = torch.load(f'{HERE}/results/{a.tag}.pt', map_location=dev)
+st = torch.load(f'{HERE}/{RES}/{a.tag}.pt', map_location=dev)
 if R['identity'] == 'enc':
     # trained history encoder (2026-11-16): a new sensor's identity = the encoder on its last k days; nothing is fitted
     dayf = id_features.day_features('rel', z['data'], train_end, ~hold, mean, std)
@@ -81,8 +84,8 @@ if R['identity'] == 'enc':
         name = 'full' if k == D else str(k)
         out['days'][name] = dict(computed=test_enc())
         print(f'k={name} days: computed {out["days"][name]["computed"]:.3f}', flush=True)
-    os.makedirs(f'{HERE}/results/newsensor', exist_ok=True)
-    json.dump(out, open(f'{HERE}/results/newsensor/{a.tag}.json', 'w'), indent=1)
+    os.makedirs(f'{HERE}/{RES}/newsensor', exist_ok=True)
+    json.dump(out, open(f'{HERE}/{RES}/newsensor/{a.tag}.json', 'w'), indent=1)
     print('DONE', flush=True)
     sys.exit(0)
 if LEARNED:
@@ -190,6 +193,6 @@ for k in [int(s) for s in a.days.split(',')]:
         d, used = fit(torch.zeros_like(comp), k); set_unseen(d); r['sft_zero'] = test_mae(); r['sft_zero_steps'] = used
     out['days'][str(k)] = r
     print(f'k={k} days: ' + ', '.join(f'{n} {v:.3f}' if isinstance(v, float) else f'{n} {v}' for n, v in r.items()), flush=True)
-os.makedirs(f'{HERE}/results/newsensor', exist_ok=True)
-json.dump(out, open(f'{HERE}/results/newsensor/{a.tag}.json', 'w'), indent=1)
+os.makedirs(f'{HERE}/{RES}/newsensor', exist_ok=True)
+json.dump(out, open(f'{HERE}/{RES}/newsensor/{a.tag}.json', 'w'), indent=1)
 print('DONE', flush=True)
