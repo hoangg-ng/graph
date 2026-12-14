@@ -1,0 +1,31 @@
+{
+ "name": "PEMS08_stae_enc_h124_s0",
+ "kind": "train",
+ "argv": [
+  "--dataset",
+  "PEMS08",
+  "--config",
+  "enc",
+  "--hold_seed",
+  "124",
+  "--seed",
+  "0",
+  "--out",
+  "results/stae_v2/PEMS08_stae_enc_h124_s0.json"
+ ],
+ "gpu_index": 0,
+ "gpu": "NVIDIA GeForce RTX 3090, 535.309.01",
+ "host": "user-System-Product-Name",
+ "git": {
+  "commit": "9c4ca8b8411813950718b165604966d9f818cbb5",
+  "branch": "jiwon-fullmage-v2-20261209",
+  "dirty": false
+ },
+ "python": "/home/user/yes/envs/jiwon-mage/bin/python",
+ "start": "2026-12-10 18:08:35",
+ "concurrent_steps_on_gpu": 1,
+ "end": "2026-12-10 18:49:46",
+ "wall_s": 2470.7048993110657,
+ "rc": 0,
+ "ok": true
+}

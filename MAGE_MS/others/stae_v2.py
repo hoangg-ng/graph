@@ -110,13 +110,26 @@ def masked_metrics(P, Y):                             # = train.py masked_metric
     return [err.mean().item(), ((((P - Y) ** 2) * m).mean().sqrt()).item(), mape.item()]
 
 
+EVAL_BS = [64]                                        # main's evaluation batch; halved on CUDA OOM (2026-12-11: PEMS07,
+                                                      # N = 883, does not fit 64 on a 24 GB GPU). Eval mode, no grad:
+                                                      # the batch size does not change the predictions.
+
+
 def predict(split, scope):
     model.eval(); model.mean_scope = scope
-    P, Y = [], []
-    with torch.no_grad():
-        for ix in idx[split].split(64):
-            x, y = batch(ix); P.append(run(x)); Y.append(y)
-    return torch.cat(P), torch.cat(Y)
+    while True:
+        P, Y = [], []
+        try:
+            with torch.no_grad():
+                for ix in idx[split].split(EVAL_BS[0]):
+                    x, y = batch(ix); P.append(run(x)); Y.append(y)
+            return torch.cat(P), torch.cat(Y)
+        except torch.OutOfMemoryError:
+            if EVAL_BS[0] == 1:
+                raise
+            del P, Y; torch.cuda.empty_cache()
+            EVAL_BS[0] //= 2
+            print(f'eval OOM -> eval batch {EVAL_BS[0]}', flush=True)
 
 
 best, best_state, wait, log, ep_times = float('inf'), None, 0, [], []
@@ -196,7 +209,7 @@ res = dict(model='staeformer', mixing='mean', config=a.config, identity=identity
            history_windows=windows, day_grid=dict(s0=s0, D=D, anchor=anchor),
            split=protocol.split_record(hold, a.holdout, a.hold_seed),
            norm=dict(mean=L['mean'].tolist(), std=L['std'].tolist(), nodes='seen', period=[0, b1]),
-           leak_test=a.leak_test, git=protocol.git_commit(),
+           eval_batch=EVAL_BS[0], leak_test=a.leak_test, git=protocol.git_commit(),
            gpu=torch.cuda.get_device_name(dev) if dev.type == 'cuda' else 'cpu',
            peak_mem_mb=torch.cuda.max_memory_allocated(dev) / 2 ** 20 if dev.type == 'cuda' else 0)
 os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
