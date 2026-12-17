@@ -1,0 +1,43 @@
+{
+ "name": "PEMS03_eac_h123_s0",
+ "kind": "train",
+ "argv": [
+  "--dataset",
+  "PEMS03",
+  "--seq_len",
+  "12",
+  "--arm",
+  "mage",
+  "--tf32",
+  "1",
+  "--data_dir",
+  "data_v2",
+  "--holdout",
+  "0.2",
+  "--seed",
+  "0",
+  "--hold_seed",
+  "123",
+  "--identity",
+  "eac",
+  "--log_val_legacy",
+  "1",
+  "--out",
+  "results/v2_full/PEMS03_eac_h123_s0.json"
+ ],
+ "gpu_index": 0,
+ "gpu": "NVIDIA GeForce RTX 3090, 535.309.01",
+ "host": "user-System-Product-Name",
+ "git": {
+  "commit": "2f0d72570980fd09587ae8119cd390637a283077",
+  "branch": "jiwon-fullmage-v2-20261209",
+  "dirty": true
+ },
+ "python": "/home/user/yes/envs/jiwon-mage/bin/python",
+ "start": "2026-12-11 22:49:52",
+ "concurrent_steps_on_gpu": 2,
+ "end": "2026-12-11 23:37:54",
+ "wall_s": 2882.145565509796,
+ "rc": 0,
+ "ok": true
+}

@@ -1,0 +1,43 @@
+{
+ "name": "PEMS08_cini_h124_s0",
+ "kind": "train",
+ "argv": [
+  "--dataset",
+  "PEMS08",
+  "--seq_len",
+  "12",
+  "--arm",
+  "mage",
+  "--tf32",
+  "1",
+  "--data_dir",
+  "data_v2",
+  "--holdout",
+  "0.2",
+  "--seed",
+  "0",
+  "--hold_seed",
+  "124",
+  "--identity",
+  "cini",
+  "--log_val_legacy",
+  "1",
+  "--out",
+  "results/v2_full/PEMS08_cini_h124_s0.json"
+ ],
+ "gpu_index": 0,
+ "gpu": "NVIDIA GeForce RTX 3090, 535.309.01",
+ "host": "user-System-Product-Name",
+ "git": {
+  "commit": "2f0d72570980fd09587ae8119cd390637a283077",
+  "branch": "jiwon-fullmage-v2-20261209",
+  "dirty": true
+ },
+ "python": "/home/user/yes/envs/jiwon-mage/bin/python",
+ "start": "2026-12-12 04:17:33",
+ "concurrent_steps_on_gpu": 2,
+ "end": "2026-12-12 04:40:10",
+ "wall_s": 1357.1999807357788,
+ "rc": 0,
+ "ok": true
+}
