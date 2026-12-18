@@ -1,7 +1,7 @@
 """SC-SAMG (Wang et al., Sensors 26(15):4995, 2026) ported into our backbone (train.py --identity scsamg).
 
 A sensor's identity is SC-SAMG's support-set representation, computed from its own k-day support set and added to the
-model input through the same slot as the computed identities (model.Forecaster.sc_embed -> prof_proj). Training is
+model input through the same slot as the computed identities (embed() -> the model's prof_proj). Training is
 SC-SAMG's episodic first-order MAML; at test the model adapts on the k support days.
 
 Kept from the paper (Sec. 4.1, 4.4)
@@ -26,6 +26,7 @@ Deviations (backbone and protocol)
 from contextlib import contextmanager
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 import protocol
@@ -35,6 +36,25 @@ D_S = 2 + 1 + TOD_BINS + 1
 INNER_STEPS, ALPHA, META_BATCH = 3, 1e-3, 8
 SUP_BS_TRAIN, SUP_BS_TEST, GRU_WIN = 64, 256, 32
 TARGET_FRAC, KS = 0.3, (1, 3, 7)
+
+
+def add_params(model, d):
+    """r_v = [s_v; GRU(support windows)], e_v = MLP(r_v), mapped to the model width (same slot as NRSI)."""
+    model.sc_gru = nn.GRU(1, D_Z, batch_first=True)
+    model.sc_mlp = nn.Sequential(nn.Linear(D_S + D_Z, 64), nn.ReLU(), nn.Linear(64, D_EMB))
+    model.prof_proj = nn.Linear(D_EMB, d)
+    model.sc_feats = None                                                # set per task / deployment below
+
+
+def embed(model):
+    """Node representation e_v = MLP([s_v; mean_w GRU(support window w)]) from model.sc_feats."""
+    f = model.sc_feats
+    N_, W_, L_ = f['win'].shape
+    # cuDNN's RNN has no eval-mode backward (test-time adaptation runs in eval mode): native kernel then, same function
+    with torch.backends.cudnn.flags(enabled=model.training or not torch.is_grad_enabled()):
+        _, h = model.sc_gru(f['win'].reshape(N_ * W_, L_, 1))
+    z = h[-1].view(N_, W_, -1).mean(1) * f['wmask'][:, None]
+    return model.sc_mlp(torch.cat([f['s'], z], -1))
 
 
 def _mae(pred, y):

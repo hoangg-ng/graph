@@ -183,7 +183,7 @@ class TestHistoryWindow(unittest.TestCase):
         """WindowIdentity (PCA, NRSI), SC-SAMG supports and the fitting methods (train.hist_window) read the same
         [lo, hi) for each (k, e)."""
         import identity as idf
-        import scsamg
+        from baselines import scsamg
         raw = synth(3); T = len(raw); b1, _ = protocol.split_bounds(T)
         _, tod, dow = prep.calendar(START, T, 5)
         data = np.concatenate([raw, np.broadcast_to(tod[:, None, None], (T, N, 1)),
@@ -270,7 +270,7 @@ class TestMeanScope(unittest.TestCase):
 
 class TestSCPT(unittest.TestCase):
     def test_scpt_seen_statistics(self):
-        import identity as idf
+        from baselines import scpt
         raw = synth(5); T = len(raw); b1, _ = protocol.split_bounds(T)
         _, tod, _ = prep.calendar(START, T, 5)
         s0, D, anchor = protocol.day_grid(tod, b1, SPD)
@@ -280,26 +280,26 @@ class TestSCPT(unittest.TestCase):
         outs = []
         for x in (x1, x2):
             torch.manual_seed(0)
-            outs.append(idf.scpt_embedding(x, b1, ~hold, (s0, anchor), dev='cpu', steps=5, spd=SPD))
+            outs.append(scpt.scpt_embedding(x, b1, ~hold, (s0, anchor), dev='cpu', steps=5, spd=SPD))
         (E1, st1), (E2, st2) = outs
         torch.testing.assert_close(st1['mu'], st2['mu']); torch.testing.assert_close(st1['sd'], st2['sd'])
         torch.testing.assert_close(E1, E2)                 # held-out rows = default embedding during training
         # 0 days: default embedding, no stored data read (garbage stored history changes nothing)
         bad = x1.copy(); bad[:b1, hold, 0] = np.nan
-        z1 = idf.scpt_identity(st1, x1, ~hold, E1, anchor, anchor, dev='cpu')
-        z2 = idf.scpt_identity(st1, bad, ~hold, E1, anchor, anchor, dev='cpu')
+        z1 = scpt.scpt_identity(st1, x1, ~hold, E1, anchor, anchor, dev='cpu')
+        z2 = scpt.scpt_identity(st1, bad, ~hold, E1, anchor, anchor, dev='cpu')
         torch.testing.assert_close(z1, z2)
         # reloaded state -> same embedding for the same history
         tmp = tempfile.mkdtemp()
         try:
             torch.save(st1, os.path.join(tmp, 's.pt')); st1b = torch.load(os.path.join(tmp, 's.pt'))
             lo, hi = protocol.history_window(3, 1, s0, D, SPD)
-            torch.testing.assert_close(idf.scpt_identity(st1, x1, ~hold, E1, lo, hi, dev='cpu'),
-                                       idf.scpt_identity(st1b, x1, ~hold, E1, lo, hi, dev='cpu'))
+            torch.testing.assert_close(scpt.scpt_identity(st1, x1, ~hold, E1, lo, hi, dev='cpu'),
+                                       scpt.scpt_identity(st1b, x1, ~hold, E1, lo, hi, dev='cpu'))
             # only [lo, hi) is read: changing data outside it changes nothing
             x3 = x1.copy(); x3[:lo, hold, 0] += 9; x3[hi:, hold, 0] -= 9
-            torch.testing.assert_close(idf.scpt_identity(st1, x1, ~hold, E1, lo, hi, dev='cpu'),
-                                       idf.scpt_identity(st1, x3, ~hold, E1, lo, hi, dev='cpu'))
+            torch.testing.assert_close(scpt.scpt_identity(st1, x1, ~hold, E1, lo, hi, dev='cpu'),
+                                       scpt.scpt_identity(st1, x3, ~hold, E1, lo, hi, dev='cpu'))
         finally:
             shutil.rmtree(tmp)
 

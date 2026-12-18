@@ -14,10 +14,10 @@ Backbone (spatial module of each block)
 Sensor identity (added to the encoder output, same slot as MAGE's learned embedding)
   learned : MAGE's learned embedding (one 128-d row per sensor)
   none    : no identity
-  profile : a computed identity (NRSI, PCA or SCPT; identity.py) mapped by one shared linear layer to 128-d
-  cini    : learned embedding + the clustering regulariser of Cini et al. (NeurIPS 2023)
-  eac     : low-rank prompt U V added to the input flow (EAC, Chen & Liang, ICLR 2025)
-  scsamg  : support-set representation of SC-SAMG (Wang et al., Sensors 2026; scsamg.py)
+  profile : a computed identity (NRSI, identity.py; PCA or SCPT, baselines/) mapped by one shared linear layer to 128-d
+  cini    : learned embedding + the clustering regulariser of Cini et al. (NeurIPS 2023; baselines/cini.py)
+  eac     : low-rank prompt U V added to the input flow (EAC, Chen & Liang, ICLR 2025; baselines/eac.py)
+  scsamg  : support-set representation of SC-SAMG (Wang et al., Sensors 2026; baselines/scsamg.py)
 
 Which sensors enter the network mean and the expert hubs (`mean_scope`): 'seen' in training and validation (held-out
 sensors cannot influence the seen sensors' forecasts, loss or model selection), 'all' at test (new sensors are live).
@@ -30,8 +30,8 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'official'))
 from src.models import MAGE as M  # noqa: E402
+from baselines import cini, eac, scsamg  # noqa: E402
 
-CINI_K = 10                        # Cini et al. App. A: K = 10 centroids
 BACKBONES = ('slim', 'full')
 
 
@@ -85,19 +85,13 @@ class Forecaster(M.MAGE):
         self.mean_scope = 'all'     # 'seen' or 'all' (set per phase by train.py)
         if identity not in ('learned', 'cini'):
             self.prompt.spatial_prompt = nn.Parameter(torch.zeros_like(self.prompt.spatial_prompt), requires_grad=False)
-        if identity == 'cini':      # official init: centroids U(-1/sqrt(d), 1/sqrt(d)), assignment logits U(0, 1)
-            self.cini_C = nn.Parameter(torch.empty(CINI_K, d).uniform_(-d ** -0.5, d ** -0.5))
-            self.cini_S = nn.Parameter(torch.empty(N, CINI_K).uniform_(0.0, 1.0))
-            self.register_buffer('cini_tau', torch.tensor(1.0))          # Gumbel temperature (x0.97 per epoch)
-        if identity == 'scsamg':    # r_v = [s_v; GRU(support windows)], e_v = MLP(r_v)
-            import scsamg
-            self.sc_gru = nn.GRU(1, scsamg.D_Z, batch_first=True)
-            self.sc_mlp = nn.Sequential(nn.Linear(scsamg.D_S + scsamg.D_Z, 64), nn.ReLU(), nn.Linear(64, scsamg.D_EMB))
-            self.prof_proj = nn.Linear(scsamg.D_EMB, d)
-            self.sc_feats = None                                             # set per task / deployment by scsamg.py
-        if identity == 'eac':       # official rank 6, init U(-0.1, 0.1); one row of U per sensor
-            self.eac_U = nn.Parameter(torch.empty(N, 6).uniform_(-0.1, 0.1))
-            self.eac_V = nn.Parameter(torch.empty(6, self.seq_len).uniform_(-0.1, 0.1))
+        # baselines: parameters created in this order so seeds and checkpoints carry over
+        if identity == 'cini':
+            cini.add_params(self, N, d)
+        if identity == 'scsamg':
+            scsamg.add_params(self, d)
+        if identity == 'eac':
+            eac.add_params(self, N, self.seq_len)
         if identity == 'profile':
             self.register_buffer('profile', profile.float())
             self.prof_proj = nn.Linear(profile.shape[1], d)
@@ -132,41 +126,15 @@ class Forecaster(M.MAGE):
             U = H + (ops.apply(0, X) + ops.lam * ops.apply(1, X))
         return U + bk.ffn(bk.ffn_norm(U)), topk
 
-    def cini_loss(self, rows):
-        """Cini et al. clustering loss (official estimator 'gt'): mean_i || V_i - softmax(S_i / tau + g) C ||_2."""
-        E, logits = self.prompt.spatial_prompt[rows], self.cini_S[rows]
-        g = -torch.log(-torch.log(torch.rand_like(logits).clamp(1e-10, 1 - 1e-7)))
-        M_ = torch.softmax(logits / self.cini_tau + g, -1)
-        return torch.norm(E - M_ @ self.cini_C, p=2, dim=-1).mean()
-
-    @torch.no_grad()
-    def cini_init_centroids(self, rows, seed):
-        """End of warm-up (official init_centroids): K-means on the known rows -> C; S = cdist(V, C) for all rows."""
-        from sklearn.cluster import KMeans
-        E = self.prompt.spatial_prompt
-        km = KMeans(n_clusters=self.cini_C.shape[0], random_state=seed, n_init='auto').fit(E[rows].detach().cpu().numpy())
-        self.cini_C.copy_(torch.tensor(km.cluster_centers_, dtype=torch.float32, device=E.device))
-        self.cini_S.copy_(torch.cdist(E, self.cini_C))
-
-    def sc_embed(self):
-        """SC-SAMG node representation e_v = MLP([s_v; mean_w GRU(support window w)]) from self.sc_feats."""
-        f = self.sc_feats
-        N_, W_, L_ = f['win'].shape
-        # cuDNN's RNN has no eval-mode backward (test-time adaptation runs in eval mode): native kernel then, same function
-        with torch.backends.cudnn.flags(enabled=self.training or not torch.is_grad_enabled()):
-            _, h = self.sc_gru(f['win'].reshape(N_ * W_, L_, 1))
-        z = h[-1].view(N_, W_, -1).mean(1) * f['wmask'][:, None]
-        return self.sc_mlp(torch.cat([f['s'], z], -1))
-
     def forward(self, x, bias=(0, 0, 0)):
         """x: (b, 12, N, C) -> (b, 12, N, 1); in training also the expert load counts (3, 16)."""
         if self.identity == 'eac':
-            x = torch.cat([x[..., :1] + (self.eac_U @ self.eac_V).T[None, :, :, None], x[..., 1:]], -1)
+            x = eac.prompt_input(self, x)
         prompt = self.prompt(x)                              # calendar embeddings + learned embedding (if any)
         if self.identity == 'profile':
             prompt = prompt + self.prof_proj(self.profile)
         elif self.identity == 'scsamg':
-            prompt = prompt + self.prof_proj(self.sc_embed())
+            prompt = prompt + self.prof_proj(scsamg.embed(self))
         h = self.encoders[0](_flatten(x)) + prompt           # H0
         known = self.mean_nodes()
         z, t1 = self.block(0, h, bias[0], known)

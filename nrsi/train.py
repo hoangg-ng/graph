@@ -27,11 +27,11 @@ import torch
 import identity as idf
 import model as mdl
 import protocol
+from baselines import cini, scpt, scsamg
 
 IDENTITIES = ['nrsi', 'pca', 'scpt', 'learned', 'none', 'cini', 'eac', 'scsamg']
 NO_HISTORY = ('learned', 'none', 'eac', 'cini')               # identities that read no stored history (unfitted)
 MILESTONES = [1, 30, 50, 70, 90, 130, 170, 210, 250, 290, 300]
-CINI_WARM, CINI_LAM, CINI_LAM_FIT, CINI_DECAY = 5, 0.5, 10.0, 0.97   # Cini et al.: warm-up, lambda, fit lambda, tau decay
 
 
 def masked_metrics(pred, y):
@@ -148,7 +148,7 @@ def main(argv=None):
         if ck is not None:                     # evaluation: encoder and statistics from the checkpoint
             scpt_state, prof = ck['scpt'], torch.zeros(N, 32)
         else:
-            prof, scpt_state = idf.scpt_embedding(zdata, train_end, seen, (s0, anchor), dev=dev, spd=spd,
+            prof, scpt_state = scpt.scpt_embedding(zdata, train_end, seen, (s0, anchor), dev=dev, spd=spd,
                                                   seed=a.seed, steps=a.scpt_steps)
     if a.identity in ('nrsi', 'pca'):
         win = idf.WindowIdentity(raw, zdata, train_end, seen, kind=a.identity, dev=dev, seed=a.seed, p0=a.id_p0,
@@ -175,7 +175,6 @@ def main(argv=None):
     bias = torch.zeros(3, margs.recur_num, device=dev)
     sct = None
     if a.identity == 'scsamg':
-        import scsamg
         sct = scsamg.SupportTasks(data, flow, train_end, hold, a.seq_len, a.horizon, mean, std, a.seed, dev,
                                   grid=(s0, D_days, spd))
     cini_rows = train_cols if a.identity == 'cini' else None
@@ -233,9 +232,9 @@ def main(argv=None):
         model.mean_scope = 'seen'
         if cini_rows is not None:              # Cini et al. epoch hooks: tau x0.97; K-means centroids after warm-up
             with torch.no_grad():
-                model.cini_tau.mul_(CINI_DECAY).clamp_(min=1e-4)
-            if ep == CINI_WARM:
-                model.cini_init_centroids(cini_rows, a.seed)
+                model.cini_tau.mul_(cini.DECAY).clamp_(min=1e-4)
+            if ep == cini.WARM:
+                cini.init_centroids(model, cini_rows, a.seed)
         perm = idx['train'][torch.randperm(len(idx['train']), device=dev)]
         for bi, ix in enumerate(perm.split(a.bs)):
             if a.max_batches and bi >= a.max_batches:
@@ -252,8 +251,8 @@ def main(argv=None):
             out, counts = model(x, bias=bias)
             loss = masked_metrics((out[..., 0] * std + mean)[..., train_cols], y[..., train_cols])[0]
             opt.zero_grad(set_to_none=True)
-            if cini_rows is not None and ep >= CINI_WARM:
-                (loss + CINI_LAM * model.cini_loss(cini_rows)).backward()
+            if cini_rows is not None and ep >= cini.WARM:
+                (loss + cini.LAM * cini.loss(model, cini_rows)).backward()
             else:
                 loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5)
@@ -284,7 +283,7 @@ def main(argv=None):
         cur['prof'] = win.eval_identity(0)
     elif a.identity == 'scpt':
         with torch.no_grad():
-            model.profile.copy_(idf.scpt_identity(scpt_state, zdata, seen, model.profile, s0, anchor, dev=dev, full=True))
+            model.profile.copy_(scpt.scpt_identity(scpt_state, zdata, seen, model.profile, s0, anchor, dev=dev, full=True))
     P, Y = predict('test')
     avg = [v.item() for v in masked_metrics(P, Y)]
     unseen = dict(unseen_mae=masked_metrics(P[..., hc], Y[..., hc])[0].item(),
@@ -419,7 +418,7 @@ def evaluate(a, ck, model, bias, predict, batch, hist_window, ts, run_info, hc, 
                         o = o[0] if isinstance(o, tuple) else o
                         l2 = masked_metrics((o[..., 0] * std + mean)[..., hc], y[..., hc])[0]
                         if a.identity == 'cini':   # regulariser kept on the new rows, centroids fixed, lambda 10
-                            l2 = l2 + CINI_LAM_FIT * model.cini_loss(hc)
+                            l2 = l2 + cini.LAM_FIT * cini.loss(model, hc)
                         o2.zero_grad(set_to_none=True); l2.backward()
                         for r_, m_ in zip(rows, rowmasks):
                             r_.grad.mul_(m_)
@@ -455,7 +454,7 @@ def evaluate(a, ck, model, bias, predict, batch, hist_window, ts, run_info, hc, 
                 if win is not None and (a.id_p0 or a.id_shrink):
                     E = win.eval_identity(-1)  # trained with the network-mean prior: 0 days -> prior
                 else:                          # otherwise: mean identity of the known sensors
-                    E = win.eval_identity(-1) if win is not None else idf.scpt_identity(
+                    E = win.eval_identity(-1) if win is not None else scpt.scpt_identity(
                         scpt_state, zdata, seen, prof0, *hist_window('0', 0), dev=dev)
                     E = E.clone(); E[hc] = E[kmask].mean(0)
             else:
@@ -465,7 +464,7 @@ def evaluate(a, ck, model, bias, predict, batch, hist_window, ts, run_info, hc, 
                     assert win.window_steps(k, e) == (lo, hi), (win.window_steps(k, e), lo, hi)
                     E = win.eval_identity(k, e)
                 else:
-                    E = idf.scpt_identity(scpt_state, zdata, seen, prof0, lo, hi, dev=dev, full=(k == 0))
+                    E = scpt.scpt_identity(scpt_state, zdata, seen, prof0, lo, hi, dev=dev, full=(k == 0))
             model.profile.copy_(E)
             if win is not None:
                 cur['prof'] = E

@@ -94,24 +94,30 @@ rebuilds the report's tables from them. Protocol and leakage tests: `python -m u
 
 ```
 nrsi/
-  train.py          training and evaluation of one model
-  model.py          MAGE / SlimMAGE forecaster with all identity variants
-  identity.py       NRSI and PCA identities (window sampling, prior), SCPT encoder
-  scsamg.py         SC-SAMG baseline (support-set encoder, first-order MAML)
-  protocol.py       split, normalisation, held-out draws, shared history windows, checkpoint checks
-  prep.py           raw PeMS -> data/
-  run.py            experiment runner
-  aggregate.py      result tables
-  test_protocol.py  protocol and leakage tests
-  official/         official MAGE code (submodule)
-  results/          result files of the report
+  train.py            training and evaluation of one model (any method)
+  model.py            MAGE / SlimMAGE forecaster with the identity slot
+  identity.py         NRSI identity (window sampling, network-mean prior)
+  protocol.py         split, normalisation, held-out draws, shared history windows, checkpoint checks
+  prep.py             raw PeMS -> data/
+  run.py              experiment runner
+  aggregate.py        result tables
+  test_protocol.py    protocol and leakage tests
+  baselines/          code of the compared methods
+    pca.py            PCA embedding (Wang et al., 2024)
+    scpt.py           SCPT (Prabowo et al., 2024)
+    cini.py           Cini et al. (2023)
+    eac.py            EAC (Chen & Liang, 2025)
+    scsamg.py         SC-SAMG (Wang et al., 2026)
+  official/           official MAGE code (submodule; also MAGE's learned embedding)
+  results/            result files of the report
 ```
 
 ## Baselines
 
-All baselines run in the same backbone, with the same live readings and the same stored history of the new sensor:
-learned embedding (MAGE), PCA embedding, SCPT, Cini et al. and EAC (new sensor's row fitted on its k days) and
-SC-SAMG (meta-learned adaptation). Deviations from the original papers are noted in `model.py` and `scsamg.py`.
+All baselines run in the same backbone, with the same live readings and the same stored history of the new sensor,
+and are selected with `train.py --identity {learned, pca, scpt, cini, eac, scsamg}`: learned embedding (MAGE), PCA
+embedding, SCPT, Cini et al. and EAC (new sensor's row fitted on its k days, `--eval_finetune 30`) and SC-SAMG
+(meta-learned adaptation). Each file in `nrsi/baselines/` describes the method and its deviations from the paper.
 
 ## References
 
