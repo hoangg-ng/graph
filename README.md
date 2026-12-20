@@ -38,8 +38,9 @@ pip install -r requirements.txt        # PyTorch >= 2.1 (CUDA recommended), nump
 
 ## Data
 
-PEMS03, PEMS04, PEMS07 and PEMS08 (traffic flow, 5-minute steps) from the ASTGNN release. Place the files as
-
+PEMS03, PEMS04, PEMS07 and PEMS08 (traffic flow, 5-minute steps) from the
+[ASTGNN release](https://github.com/guoshnBJTU/ASTGNN) (`data/PEMS0X/PEMS0X.npz`;
+Song et al., 2020, https://doi.org/10.1609/aaai.v34i01.5438). Place the files as
 ```
 nrsi/raw/ASTGNN/data/PEMS0X/PEMS0X.npz
 ```
